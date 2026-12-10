@@ -846,6 +846,19 @@ export function stirrupKind(st, index) {
   return index === 0 ? 'outer' : 'inner';
 }
 
+/**
+ * Antall bein en rad får når typen byttes til `kind` (sluttrunden, punkt 9):
+ * - `link`: 1 — en binder er ett bein; et antall fra en lukket bøyle betyr noe annet.
+ * - `inner`: beholdes når det er et partall ≥ 2 (hele lukkede bøyler), ellers 2.
+ * - `outer`: beholdes når det er minst 2, ellers 2.
+ */
+export function legsForKind(kind, legs) {
+  const n = Math.round(Number(legs));
+  if (kind === 'link') return 1;
+  if (kind === 'inner') return Number.isFinite(n) && n >= 2 && n % 2 === 0 ? n : 2;
+  return Number.isFinite(n) && n >= 2 ? n : 2;
+}
+
 /** Indeksen til den (første) ytre bøyleraden, eller −1. */
 export function outerStirrupIndex(state = {}) {
   const rows = (state.shear || {}).stirrups || [];
