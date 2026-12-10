@@ -100,7 +100,7 @@ import {
   withResultView,
   RESULT_VIEW_ENVELOPE,
   prestressStageRows, prestressLossRows,
-  shearRowsMode, shearRowLines, shearDetailingRows, stirrupKindLabel,
+  shearRowsMode, shearRowLines, shearDetailingRows, stirrupKindLabel, SHEAR_ROW_COLUMNS, shearRowCells,
 } from './results.js';
 
 /* ================================================================== *
@@ -290,6 +290,38 @@ const STIRRUP_KIND_OPTION = Object.freeze({
   inner: 'Inner — closed stirrup(s) inside',
   link: 'Link — single legs / S-hooks',
 });
+
+/** Hjelpeteksten under en bøylerad, per type (v6 §5): hva «legs» teller. */
+export const STIRRUP_LEGS_HELP = Object.freeze({
+  inner: '2 legs per closed stirrup — 4 legs = two stirrups',
+  link: '1 leg per link',
+});
+
+/** «1 bar» / «5 bars». */
+export function barsText(n) {
+  return `${n} bar${Number(n) === 1 ? '' : 's'}`;
+}
+
+/** «A_sw/s 0.524 mm²/mm» for én rad — samme tekst ved bygging og ved redigering. */
+function aswText(st) {
+  return `A<sub>sw</sub>/s ${fmtNumber(aswPerSpacing(st), 3)} mm²/mm`;
+}
+
+/**
+ * Antall bein for flere bøylerader, uten å legge sammen bein med ULIK c/c: «4 legs»
+ * når alle radene har samme c/c, ellers «2 legs c/c 150 + 1 leg c/c 300». Bein med
+ * ulik senteravstand er ikke like mange per meter, så summen ville vært feil tall.
+ */
+export function stirrupLegsText(list = []) {
+  const legs = (n) => `${n} leg${n === 1 ? '' : 's'}`;
+  const by = new Map();
+  for (const st of list) {
+    const key = Number(st.spacing);
+    by.set(key, (by.get(key) || 0) + (Number(st.legs) || 0));
+  }
+  if (by.size <= 1) return legs([...by.values()][0] || 0);
+  return [...by].map(([s, n]) => `${legs(n)} c/c ${fmtNumber(s, 0)}`).join(' + ');
+}
 
 const CALC_VERB = {
   bending: { short: 'Calculate M_Rd', long: 'Calculate bending resistance' },
@@ -1017,19 +1049,25 @@ export function shearPanel(result, stirrups = []) {
 export function shearRowsHtml(sh, stirrups = []) {
   if (!shearRowsMode(sh)) return '';
   const lines = shearRowLines(sh, stirrups);
+  // Kolonnene og cellene er `SHEAR_ROW_COLUMNS`/`shearRowCells` fra results.js —
+  // de samme rapporten bruker, så skjerm og papir viser like kolonner og like tall
+  // (også «counted»/«not counted»).
   const rowsHtml = lines.map((l) => {
     const off = l.status === 'not_counted';
     const tone = off ? 'text-slate-500 line-through' : '';
-    const status = l.status === 'counted' ? '' : `<span class="${off ? 'text-amber-300' : 'text-amber-200'} no-underline">${esc(l.statusText)}</span>`;
-    return `<tr class="border-b border-slate-800" data-shear-row="${esc(l.id)}">
-      <td class="py-0.5 text-slate-400">${esc(l.id)}</td>
-      <td>${esc(l.kindLabel)}</td>
-      <td class="${tone}">${l.dia === null ? DASH : `Ø${fmtNumber(l.dia, 0)}`} c/c ${fmtNumber(l.spacing, 0)}${l.legs === null ? '' : ` · ${fmtNumber(l.legs, 0)} leg${l.legs === 1 ? "" : "s"}`}</td>
-      <td class="text-right ${tone}">${fmtNumber(l.asw_s, 3)}</td>
-      <td class="text-right ${tone}">${fmtNumber(l.fywd, 0)}</td>
-      <td class="text-right ${tone}">${fmtForceKN(l.V_Rd_s)}</td>
-      <td class="pl-2">${status}</td></tr>`;
+    const cells = shearRowCells(l).map((txt, k) => {
+      const col = SHEAR_ROW_COLUMNS[k];
+      if (col.key === 'status') {
+        const cls = l.status === 'counted' ? 'text-emerald-300' : off ? 'text-amber-300' : 'text-amber-200';
+        return `<td class="pl-2 ${cls}">${esc(txt)}</td>`;
+      }
+      if (col.key === 'id') return `<td class="py-0.5 text-slate-400">${esc(txt)}</td>`;
+      const struck = col.key === 'kind' ? '' : tone;
+      return `<td class="${col.num ? 'text-right ' : ''}${struck}">${esc(txt)}</td>`;
+    }).join('');
+    return `<tr class="border-b border-slate-800" data-shear-row="${esc(l.id)}">${cells}</tr>`;
   }).join('');
+  const head = SHEAR_ROW_COLUMNS.map((c) => `<th class="font-medium${c.num ? ' text-right' : ''}${c.key === 'status' ? ' pl-2' : ''}">${c.html}</th>`).join('');
   const checks = shearDetailingRows(sh).map((c) => {
     const cls = c.ok === false ? 'text-rose-300' : c.ok === true ? 'text-emerald-300' : 'text-slate-400';
     return `<div class="flex justify-between gap-2" data-shear-check="${c.key}"><span class="text-slate-400">${esc(c.label)}</span>` +
@@ -1038,10 +1076,7 @@ export function shearRowsHtml(sh, stirrups = []) {
   return `<div class="mt-2" data-role="shear-rows">
     <div class="text-[11px] text-slate-400 mb-0.5">Stirrup rows — contribution to V<sub>Rd,s</sub></div>
     <table class="w-full text-[11px] num">
-      <thead><tr class="text-slate-500 text-left border-b border-slate-700">
-        <th class="font-medium">Row</th><th class="font-medium">Type</th><th class="font-medium">Stirrups</th>
-        <th class="font-medium text-right">A<sub>sw</sub>/s</th><th class="font-medium text-right">f<sub>ywd</sub></th>
-        <th class="font-medium text-right">V<sub>Rd,s,i</sub> [kN]</th><th></th></tr></thead>
+      <thead><tr class="text-slate-500 text-left border-b border-slate-700">${head}</tr></thead>
       <tbody>${rowsHtml}</tbody></table>
     <div class="text-[11px] mt-1 space-y-0.5">${checks}</div>
   </div>`;
@@ -2867,7 +2902,7 @@ export function createUI(deps) {
         dc: `d<sub>c</sub> ${fmtNumber(layer.dc, 1)}` +
           (shared ? ` · d ${fmtLength(d, 0)}` : '') +
           (isLocked(layer.id) ? ' <span title="Derived automatically (EC2 8.2 stacking)">🔒</span>' : ''),
-        facts: `A<sub>s</sub> ${fmtArea(area)} mm²${perMeter} · d ${fmtLength(d, 0)} mm · ${n} bars`,
+        facts: `A<sub>s</sub> ${fmtArea(area)} mm²${perMeter} · d ${fmtLength(d, 0)} mm · ${barsText(n)}`,
         open,
         editor: open ? rowEditor(layer, s) : '',
         rowTag,
@@ -2932,7 +2967,7 @@ export function createUI(deps) {
       <div class="text-[11px] text-slate-500 num md:text-right md:w-44 space-y-1">
         <div>Shorthand: <span class="font-mono text-slate-400">${esc(shorthandOf(layer))}</span></div>
         <div>A<sub>s</sub> ${fmtArea(layerArea(layer))} mm²${state.sectionType === 'slab' ? '/m' : ''}</div>
-        <div>${layerBarCount(layer)} bars drawn</div>
+        <div>${barsText(layerBarCount(layer))} drawn</div>
         <button type="button" class="chip mt-1" data-close="1">Close</button>
       </div>
     </div>`;
@@ -3367,7 +3402,8 @@ export function createUI(deps) {
         </div>
       </div>
       <div class="flex items-center gap-2 mt-1 pl-8">
-        <span class="text-[11px] text-slate-500 num hidden md:inline">A<sub>sw</sub>/s ${fmtNumber(aswPerSpacing(st), 3)} mm²/mm</span>
+        ${STIRRUP_LEGS_HELP[kind] ? `<span class="text-[11px] text-slate-400" data-legs-help="${esc(st.id)}">${STIRRUP_LEGS_HELP[kind]}</span>` : ''}
+        <span class="text-[11px] text-slate-500 num hidden md:inline" data-asw="${esc(st.id)}">${aswText(st)}</span>
         <button type="button" class="ml-auto px-2 py-1 rounded hover:bg-rose-900/50 text-slate-400 hover:text-rose-300"
                 data-remove-stirrup="${esc(st.id)}" title="Remove stirrup row">✕</button>
       </div>
@@ -3401,8 +3437,8 @@ export function createUI(deps) {
       // `legs` er et ANTALL (heltall, minst 2 — en bøyle har to ben). `dia` og
       // `spacing` avvises under 1 mm: `aswPerSpacing` deler på `spacing`, og
       // en null der ville gitt et uendelig A_sw/s som ingen validering fanger.
-      // `fywk` har ingen øvre grense her — valideringen krever bare at alle
-      // rader er enige.
+      // `fywk` har ingen øvre grense her. Radene kan ha ULIK f_ywk (v6 §3.2):
+      // motoren regner hver rad med sin egen f_ywd.
       // En binder (`link`) kan ha ETT bein; lukkede bøyler minst to (v6 §1.2).
       // At en indre bøyle skal ha et PARTALL, sier valideringen — feltet godtar
       // tallet, så brukeren ser meldingen i stedet for at tastetrykket forsvinner.
@@ -3415,11 +3451,18 @@ export function createUI(deps) {
         // Feltet normaliseres PÅ STEDET, og raden bygges IKKE om — se
         // `stirrupEditInFlight`. Resten av sida (tegning, validering,
         // bunnlinje) skal derimot oppdateres, derfor et fullt `render()`.
-        el.value = fmtNumber(value, field === 'legs' ? 0 : 1);
+        // `fmtInput`, som når raden bygges: `fmtNumber(…, 1)` ga «10.0» etter
+        // redigering og «10» etter neste omtegning — samme tall, to utseender.
+        el.value = fmtInput(value, field === 'legs' ? 0 : 1);
         stirrupEditInFlight = true;
         invalidate();
         render();
         stirrupEditInFlight = false;
+        // Raden bygges ikke om (se over), så A_sw/s i raden må oppdateres her —
+        // ellers sto den på verdien fra før redigeringen.
+        const row = (store.getState().shear?.stirrups || []).find((x) => x.id === el.dataset.s);
+        const asw = host.querySelector(`[data-asw="${CSS.escape(el.dataset.s)}"]`);
+        if (row && asw) asw.innerHTML = aswText(row);
       }, rules);
     });
   }
@@ -4457,12 +4500,15 @@ export function createUI(deps) {
     // cellen som før.
     const stLayers = state.layers || [];
     const theta = activeComboTheta(state);
+    // «same row as L1», ikke «row L2»: radens id er id-en til dens FØRSTE lag, så
+    // det første laget sto som «L2 row L2» — en tautologi som ikke sa hvem det delte med.
     const rowNote = (id) => {
       const layer = stLayers.find((l) => l.id === id);
-      const row = layer ? sharedRowId(layer, stLayers) : null;
-      if (!row) return '';
+      if (!layer || !sharedRowId(layer, stLayers)) return '';
+      const row = layerRows(stLayers).find((r) => r.layers.some((l) => l.id === id));
+      const others = row.layers.filter((l) => l.id !== id).map((l) => l.id);
       const d = layerDepth(layer, sectionHeight(state), theta);
-      return ` <span class="text-sky-300 text-[10px]">row ${esc(row)} · d ${fmtLength(d, 0)}</span>`;
+      return ` <span class="text-sky-300 text-[10px]">same row as ${esc(others.join(', '))} · d ${fmtLength(d, 0)}</span>`;
     };
     if (!layers.length) return `<p class="text-[12px] text-slate-500">${DASH}</p>`;
     const fyd = toNum(mats.fyd);
@@ -4734,7 +4780,43 @@ export function createUI(deps) {
    * Markørposisjonen følger med: å komme tilbake til feltet med markøren
    * plutselig i posisjon 0 er en halv rettelse.
    */
+  /**
+   * DET TAPTE FØRSTE KLIKKET (✕ på et lag rett etter å ha skrevet i f_ywk,
+   * «Calculate» rett etter å ha slettet et lag).
+   *
+   * ÅRSAK: et klikk er `mousedown` + `mouseup` på SAMME element. `mousedown` på
+   * knappen flytter fokus, feltet får `blur`, `blur` lagrer verdien og kaller
+   * `render()` — og `render()` bygger radlistene på nytt med `innerHTML`. Knappen
+   * brukeren holder nede, er da byttet ut med en ny; `mouseup` lander på den nye,
+   * og nettleseren sender aldri `click`.
+   *
+   * RETTING: mens en knapp holdes nede, venter omtegningen til knappen er sluppet og
+   * klikket er levert (`setTimeout(0)` etter `pointerup` kommer etter `click`).
+   * Bare for knapper/lenker: et dra i figuren eller CAD-editoren skal fortsatt tegne
+   * om underveis.
+   */
+  let pointerHeld = false;
+  let renderPending = false;
+  function setupDeferredRender() {
+    const PRESSABLE = 'button, a[href], [role="button"], summary';
+    document.addEventListener('pointerdown', (e) => {
+      pointerHeld = !!(e.button === 0 && e.target?.closest?.(PRESSABLE));
+    }, true);
+    const release = () => {
+      if (!pointerHeld) return;
+      pointerHeld = false;
+      setTimeout(() => {
+        if (renderPending && !pointerHeld) { renderPending = false; render(); }
+      }, 0);
+    };
+    document.addEventListener('pointerup', release, true);
+    document.addEventListener('pointercancel', release, true);
+    window.addEventListener('blur', release);
+  }
+
   function render() {
+    if (pointerHeld) { renderPending = true; return; }
+    renderPending = false;
     const before = document.activeElement;
     const address = focusAddress(before);
     const caret = before && typeof before.selectionStart === 'number'
@@ -4931,11 +5013,11 @@ export function createUI(deps) {
         `z ${fmtNumber(s.shear.z_factor, 2)}·d`;
       // Antall bein (v6 §5) står med når det er mer enn én rad: Σ A_sw/s alene sier
       // ikke om 2,36 mm²/mm er tre Ø10-bøyler eller én Ø16.
-      const legsTotal = list.reduce((n, st) => n + (Number(st.legs) || 0), 0);
+      // Bein fra rader med ULIK c/c summeres ikke stille (`stirrupLegsText`).
       shearSum.innerHTML = list.length
         ? `${list.length} row${list.length === 1 ? '' : 's'} · ΣA<sub>sw</sub>/s ` +
           `${fmtNumber(totalAswPerSpacing(list), 3)} mm²/mm` +
-          (list.length > 1 ? ` · ${legsTotal} legs` : '') + ` · ${strut}`
+          (list.length > 1 ? ` · ${stirrupLegsText(list)}` : '') + ` · ${strut}`
         : s.sectionType === 'slab'
           ? `V<sub>Rd</sub> = V<sub>Rd,c</sub> · no shear reinforcement (slab)`
           : `No stirrups · V<sub>Rd</sub> = V<sub>Rd,c</sub> · ${strut}`;
@@ -5473,6 +5555,7 @@ export function createUI(deps) {
     mount() {
       setupFields();
       setupShorthand();
+      setupDeferredRender();
       setupShear();
       setupCombos();
       setupDocIO();

@@ -19,10 +19,10 @@ import { drawSection, sectionViewBox, stirrupRowsGeometry } from '../js/section-
 import { buildReportHtml } from '../js/report.js';
 import {
   CODE_MESSAGES, ENGINE_CODES, VALIDATION_CODES, checkRows, describeWarning, messageForCode,
-  shearDetailingRows, shearRowLines, shearRowsMode,
+  shearDetailingRows, shearRowLines, shearRowsMode, SHEAR_ROW_COLUMNS, shearRowCells,
 } from '../js/results.js';
 import {
-  EXAMPLE_FILES, SHORTHAND_HELP, applyShorthand, exampleUrl, layerRowHtml, parseShorthand, planShorthand, shearPanel, shearRowsHtml,
+  EXAMPLE_FILES, SHORTHAND_HELP, STIRRUP_LEGS_HELP, applyShorthand, barsText, stirrupLegsText, exampleUrl, layerRowHtml, parseShorthand, planShorthand, shearPanel, shearRowsHtml,
   shorthandOf, shorthandPreview, validationWhere,
 } from '../js/ui.js';
 import { corpusLines, parseShorthandMaster } from './shorthand-master.mjs';
@@ -413,6 +413,40 @@ test('bøyleradene: summen av radbidragene er V_Rd,s, og en rad utenfor telles i
   assert.match(shearRowsHtml(sh), /not counted/);
   const st = shearDetailingRows(sh).find((c) => c.key === 'st');
   assert.equal(st.ok, false);
+  // Skjermtabellen har rapportens kolonner, i samme rekkefølge, og «counted» står.
+  const html = shearRowsHtml(sh);
+  const heads = [...html.matchAll(/<th(?: [^>]*)?>(.*?)<\/th>/g)].map((m) => m[1]);
+  assert.deepEqual(heads, SHEAR_ROW_COLUMNS.map((c) => c.html));
+  const firstRow = html.match(/<tr class="border-b border-slate-800" data-shear-row="S1">(.*?)<\/tr>/s)[1];
+  const cells = [...firstRow.matchAll(/<td[^>]*>(.*?)<\/td>/g)].map((m) => m[1]);
+  assert.deepEqual(cells, shearRowCells(lines[0]));
+  assert.ok(cells.includes(lines[0].statusText));
+});
+
+test('bøyleradene: bein-tekst uten å summere ulik c/c, hjelpetekst per type, A_sw/s oppdateres på stedet', () => {
+  assert.equal(stirrupLegsText([{ legs: 2, spacing: 150 }, { legs: 2, spacing: 150 }]), '4 legs');
+  assert.equal(stirrupLegsText([{ legs: 2, spacing: 150 }, { legs: 1, spacing: 300 }]), '2 legs c/c 150 + 1 leg c/c 300');
+  assert.equal(STIRRUP_LEGS_HELP.inner, '2 legs per closed stirrup — 4 legs = two stirrups');
+  assert.equal(STIRRUP_LEGS_HELP.link, '1 leg per link');
+  assert.equal(barsText(1), '1 bar');
+  assert.equal(barsText(5), '5 bars');
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  const bind = src.slice(src.indexOf('function bindStirrupRows'), src.indexOf('function setupShear'));
+  // Raden bygges ikke om under redigering (`stirrupEditInFlight`), så spennet MÅ settes her.
+  assert.match(bind, /stirrupEditInFlight = false;[\s\S]*data-asw=[\s\S]*asw\.innerHTML = aswText\(row\)/);
+  assert.match(bind, /el\.value = fmtInput\(value/, 'samme format som når raden bygges («10», ikke «10.0»)');
+  assert.doesNotMatch(src, /alle\s+\/\/\s*rader er enige|krever bare at alle\s*\n?\s*\/\/\s*rader/);
+});
+
+test('det første klikket etter et felt: omtegning venter mens en knapp holdes nede', () => {
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  const render = src.slice(src.indexOf('  function render() {'), src.indexOf('  function renderAll() {'));
+  assert.match(render, /if \(pointerHeld\) \{ renderPending = true; return; \}/);
+  const setup = src.slice(src.indexOf('function setupDeferredRender'), src.indexOf('  function render() {'));
+  assert.match(setup, /'pointerdown'[\s\S]*closest\?\.\(PRESSABLE\)/);
+  assert.match(setup, /'pointerup', release, true/);
+  assert.match(setup, /setTimeout\(/, 'etter at click er levert');
+  assert.match(src, /setupDeferredRender\(\);/);
 });
 
 test('kontrolltabellen: s_t-kontrollen vises bare når motoren sendte den', () => {
