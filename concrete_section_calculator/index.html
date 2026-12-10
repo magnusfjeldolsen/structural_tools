@@ -785,6 +785,12 @@
         <button type="button" id="doc-save-json" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600">⬇ Save JSON</button>
         <button type="button" id="doc-load-json" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600">⬆ Load JSON</button>
         <input type="file" id="doc-load-input" accept=".json" class="hidden">
+        <!-- Eksempler (v6, sak #102): lastes som en fil fra `examples/`, samme vei som
+             «Load JSON». Valgene fylles fra `EXAMPLE_FILES` i ui.js — én liste. -->
+        <select id="doc-examples" class="!w-auto !py-1 text-xs" aria-label="Load an example"
+                title="Load a worked example (replaces the current input)">
+          <option value="">Examples…</option>
+        </select>
         <span class="text-slate-500">Save or load the whole setup — geometry, materials, reinforcement and load combinations — as a file. «Share» in the top bar puts the same setup in a link.</span>
       </div>
       <!-- RESERVEVEIEN FOR «Share», og INGEN annen vei.
