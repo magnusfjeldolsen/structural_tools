@@ -27,12 +27,12 @@
 import { SCHEMA_VERSION } from './meta.js';
 import {
   createCombo, createLayer, createStirrup, DEFAULT_STIRRUP_DIA,
-  COMBO_TYPES, recomputeAutoDc, stackedDc, stirrupCoverDia,
+  COMBO_TYPES, recomputeAutoDc, stackedDc, stirrupCoverDia, stirrupSideDia,
   autoComboName,
   isAutoComboName,
-  layerBarCount, layerRows, normaliseRowFields,
+  barArea, layerArea, layerRows, normaliseRowFields,
 } from './rebar.js';
-import { allowedAnalyses, SLAB_WIDTH } from './section.js';
+import { allowedAnalyses, derived, SLAB_WIDTH } from './section.js';
 import { normalizePolygon, polygonBounds, rectanglePolygon } from './polygon.js';
 import {
   CEMENT_CLASSES, CREEP_DEFAULTS, EXPOSURE_CLASSES, PRESTRESS_STAGE_DEFAULTS, SLS_DEFAULTS,
@@ -841,6 +841,13 @@ export function createStore(initial) {
      * eneste kilde til diameteren.
      */
     updateStirrup(id, values) {
+      // `dc` avhenger av de AVLEDEDE bøylediameterne, ikke av feltet `dia` alene:
+      // å gjøre en Ø12-rad om til `link` endrer `stirrupCoverDia` (bindere teller
+      // ikke) uten at `dia` er nevnt. MÅLT før: ytre Ø8 + rad Ø12 gjort om til
+      // `link` ga L1 dc = 57 der 53 er riktig, helt til noe annet trigget en
+      // omregning. Sammenlikn før/etter, som `patch` gjør.
+      const beforeCover = stirrupCoverDia(state);
+      const beforeSide = stirrupSideDia(state);
       state = cloneState({
         ...state,
         shear: {
@@ -848,7 +855,10 @@ export function createStore(initial) {
           stirrups: (state.shear.stirrups || []).map((st) => (st.id === id ? { ...st, ...values } : st)),
         },
       });
-      if ('dia' in values) applyAutoDc();
+      if ('dia' in values || stirrupCoverDia(state) !== beforeCover
+        || stirrupSideDia(state) !== beforeSide) {
+        applyAutoDc();
+      }
       notify();
       return state;
     },
@@ -1001,43 +1011,78 @@ export function createStore(initial) {
       return state;
     },
 
+    /** Finnes det en parkert bjelke som «Regn som bred bjelke» ville erstattet? */
+    hasParkedBeam() {
+      return Boolean((state.stash || {}).beam);
+    },
+
     /**
-     * «Regn som bred bjelke» (v6 §4): plata blir en BJELKE med `b = 1000`, og
-     * hvert `Ø c/c s`-lag et bjelkelag med `count = round(1000/s)` og `spacing = s`
-     * bevart — jernene ligger da sideveis NØYAKTIG der plata tegnet dem
-     * (`rowBarPositions`: samme sentrerte c/c-rutenett). Et lag nr. k ≥ 1 i en
-     * delt platerad er tegnet med ett jern færre og forskjøvet; det tar med seg
-     * det antallet og forskyvningen som `y_offset`, så flettingen står.
+     * «Regn som bred bjelke» (v6 §4, gjennomgangsrunden): plata blir en BJELKE med
+     * `b = 1000`.
      *
-     * Bjelken får en standard YTRE bøyle (`createStirrup`). Auto-`dc` regnes på
-     * nytt, så jernene legger seg innenfor bøylen; et låst lag står.
+     * - Hvert `Ø c/c s`-lag blir `count = round(1000/s)` jern. Arealet per meter er
+     *   bevart opp til avrundingen (c150: 6,67 → 7 jern, +5 %); `summary` sier hvor mye.
+     * - Et lag ALENE i sin rad beholder c/c `s` når jernene får plass innenfor bøylen
+     *   (`(n−1)·s/2 + Ø/2 ≤ b/2 − c_side − Ø_bøyle`); ellers automatisk plassering.
+     *   MÅLT før: c100 og c150 ga `row_bars_outside_stirrup` — et c/c-rutenett over
+     *   hele meteren ligger utenfor bøylen i en bjelke.
+     * - Lag som DELER rad gjøres om til automatisk fletting (uten c/c og offset): to
+     *   c/c-rutenett med ett jern færre i det ene mistet areal (Ø12 c200: 565 → 452).
+     * - Én ytre standardbøyle med c/c som oppfyller s_l,max = 0,75·d for det nye snittet
+     *   (rundet NED til 25 mm, maks 200). Når Ø_standard ikke gir ρ_w,min (9.2.2(5)) på
+     *   den c/c-en, tas neste diameter. Indre bøyler legges IKKE til: s_t-advarselen
+     *   (9.2.2(8)) forteller brukeren at de trengs.
      *
-     * Plata PARKERES i `stash.slab` som ved et vanlig typebytte, så den kan hentes
-     * tilbake urørt. En parkert bjelke ERSTATTES — den nye bjelken er den levende,
-     * og nøyaktig én kopi per type er invarianten i `stash`.
+     * Plata PARKERES i `stash.slab` som ved et vanlig typebytte. En parkert BJELKE
+     * erstattes bare når kalleren sier det (`overwriteParkedBeam: true`): ellers
+     * returneres `{converted: false, reason: 'parked_beam_exists'}` og ingenting endres —
+     * brukerens bjelke skal ikke forsvinne i det stille. `hasParkedBeam()` sier på
+     * forhånd om det er tilfellet.
      *
-     * @returns {object|null} ny tilstand, eller `null` når snittet ikke er en plate
+     * @param {{overwriteParkedBeam?: boolean}} [opts]
+     * @returns {{converted: boolean, reason?: string, replacedParkedBeam?: boolean,
+     *   layers?: Array<{id:string, dia:number, spacing_before:number, count:number,
+     *   area_before:number, area_after:number, placement:'cc'|'auto',
+     *   auto_reason:null|'shared_row'|'does_not_fit'}>,
+     *   stirrup?: {id:string, dia:number, spacing:number, sl_max:number|null}}}
      */
-    convertSlabToWideBeam() {
-      if (state.sectionType !== 'slab') return null;
+    convertSlabToWideBeam({ overwriteParkedBeam = false } = {}) {
+      if (state.sectionType !== 'slab') return { converted: false, reason: 'not_slab' };
+      const parkedBeam = Boolean((state.stash || {}).beam);
+      if (parkedBeam && !overwriteParkedBeam) {
+        return { converted: false, reason: 'parked_beam_exists' };
+      }
       const parked = captureSection(state);
       const rows = layerRows(state.layers);
+      const coverSide = Number(state.cover_side) || 0;
+      // Bøylen først: den bestemmer om et c/c-rutenett får plass innenfor den.
+      let stirrup = createStirrup({ ...state, sectionType: 'beam' }, { id: nextStirrupId() });
+      const stDia = Number(stirrup.dia) || 0;
+      const summary = [];
       const layers = state.layers.map((l) => {
         if (l.mode !== 'spacing') return { ...l };
         const row = rows.find((r) => r.layers.includes(l));
-        const m = row ? row.layers.length : 1;
-        const k = row ? row.layers.indexOf(l) : 0;
+        const shared = Boolean(row && row.layers.length > 1);
         const s = Number(l.spacing);
-        const n = layerBarCount(l);
-        const out = { ...l, mode: 'bars', count: k === 0 ? n : Math.max(1, n - 1), spacing: s };
-        const off = k === 0 ? 0 : (k * s) / m - s / 2;
-        if (off !== 0) out.y_offset = off;
-        else delete out.y_offset;
-        return createLayer({ sectionType: 'beam' }, out);
+        const dia = Number(l.dia);
+        const count = Math.max(1, Math.round(SLAB_WIDTH / s));
+        const fits = (count - 1) * s / 2 + dia / 2 <= SLAB_WIDTH / 2 - coverSide - stDia + 1e-9;
+        const keepCc = !shared && fits;
+        const out = { ...l, mode: 'bars', count };
+        if (keepCc) out.spacing = s;
+        else delete out.spacing;
+        delete out.y_offset;
+        const conv = createLayer({ sectionType: 'beam' }, out);
+        summary.push({
+          id: l.id, dia, spacing_before: s, count,
+          area_before: layerArea(l), area_after: layerArea(conv),
+          placement: keepCc ? 'cc' : 'auto',
+          auto_reason: keepCc ? null : (shared ? 'shared_row' : 'does_not_fit'),
+        });
+        return conv;
       });
       const geometry = { b: SLAB_WIDTH, h: (state.geometry || {}).h };
       const shell = { ...state, sectionType: 'beam', geometry, layers };
-      const stirrup = createStirrup(shell, { id: nextStirrupId() });
       state = normalise(cloneState({
         ...shell,
         shear: { ...state.shear, stirrups: [stirrup] },
@@ -1045,8 +1090,41 @@ export function createStore(initial) {
         result: null,
       }));
       applyAutoDc();
+      // c/c fra s_l,max for DET NYE snittet (`d` er skjemaets estimat, som
+      // `validate()` bruker), rundet ned til 25 mm og høyst 200.
+      const d = derived(state).d_eff;
+      const slMax = Number.isFinite(d) && d > 0 ? 0.75 * d : null;
+      if (slMax !== null) {
+        const sp = Math.max(25, Math.min(200, Math.floor(slMax / 25) * 25));
+        // ρ_w,min (9.2.2(5)): neste standarddiameter til A_sw/s rekker.
+        const need = (0.08 * Math.sqrt(Number((state.concrete || {}).fck)) / Number(stirrup.fywk))
+          * SLAB_WIDTH;
+        let dia = Number(stirrup.dia);
+        for (const cand of [dia, 14, 16, 20]) {
+          if (cand < dia) continue;
+          dia = cand;
+          if (!(Number(stirrup.legs) * barArea(dia) / sp < need)) break;
+        }
+        stirrup = { ...stirrup, spacing: sp, dia };
+        state = cloneState({ ...state, shear: { ...state.shear, stirrups: [stirrup] } });
+        applyAutoDc();
+        if (dia !== stDia) {
+          // En grovere bøyle flytter jernene inn og gjør `d` mindre: c/c må kanskje ned.
+          const d2 = derived(state).d_eff;
+          const sp2 = Math.max(25, Math.min(sp, Math.floor((0.75 * d2) / 25) * 25));
+          if (Number.isFinite(sp2) && sp2 !== sp) {
+            stirrup = { ...stirrup, spacing: sp2 };
+            state = cloneState({ ...state, shear: { ...state.shear, stirrups: [stirrup] } });
+          }
+        }
+      }
       notify();
-      return state;
+      return {
+        converted: true,
+        replacedParkedBeam: parkedBeam,
+        layers: summary,
+        stirrup: { id: stirrup.id, dia: stirrup.dia, spacing: stirrup.spacing, sl_max: slMax },
+      };
     },
 
     /**

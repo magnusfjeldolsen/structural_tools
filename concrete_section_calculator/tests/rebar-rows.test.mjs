@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 import { buildPayload } from '../js/payload.js';
 import {
-  barPlacementOpts, barPositions, createLayer, createStirrup, interleavePattern, layerRows,
+  barPlacementOpts, barPositions, createLayer, createStirrup, interleavePattern, layerArea, layerRows,
   recomputeAutoDc, resolveRows, rowBarPositions, stackedDc, stirrupCoverDia, stirrupLegPositions,
   stirrupSideDia,
 } from '../js/rebar.js';
@@ -269,9 +269,10 @@ test('stirrupLegPositions: flere rader — samlet jevn fordeling, sammenhengende
 
 test('stirrupLegPositions: indre bein og bindere omfar nærmeste ledige jern, uten vindu', () => {
   // 1000 bred, Ø16 c200 (5 stk: 0, ±200, ±400) i UK, ytre + indre (2 bein) + binder
-  // (1 bein): tre automatiske bein, pitch = 920/4 = 230 → −230, 0, 230. Hvert går
-  // til nærmeste ledige jern: −200, 0, 200 — 30 mm unna, utenfor det gamle vinduet
-  // min(pitch/2, 1,5·(16 + 10)/2) = 19,5 mm.
+  // (1 bein): tre automatiske bein, pitch = 920/4 = 230 → −230, 0, 230. Den lukkede
+  // indre bøyla får speilparet ±230 og binderen midtplassen (symmetrisk tildeling,
+  // gjennomgangsrunden). Hvert går til nærmeste ledige jern: −200, 0, 200 — 30 mm
+  // unna, utenfor det gamle vinduet min(pitch/2, 1,5·(16 + 10)/2) = 19,5 mm.
   const store = createStore({ geometry: { b: 1000, h: 350 } });
   store.updateLayer('L1', { dia: 16, count: 5, spacing: 200 });
   store.updateStirrup('S1', { dia: 10, spacing: 200 });
@@ -279,25 +280,68 @@ test('stirrupLegPositions: indre bein og bindere omfar nærmeste ledige jern, ut
   store.addStirrup({ kind: 'link', dia: 10, spacing: 200, legs: 1 });
   const s = store.getState();
   const legs = stirrupLegPositions(s, barGeometry(s));
-  assert.deepEqual(legs.filter((l) => l.row_id === 'S2').map((l) => l.y), [-200, 0]);
-  assert.deepEqual(legs.filter((l) => l.row_id === 'S3').map((l) => l.y), [200]);
+  assert.deepEqual(legs.filter((l) => l.row_id === 'S2').map((l) => l.y), [-200, 200]);
+  assert.deepEqual(legs.filter((l) => l.row_id === 'S3').map((l) => l.y), [0]);
   assert.ok(legs.filter((l) => !l.outer).every((l) => l.snapped));
 });
 
-test('stirrupLegPositions: færre ledige jern enn bein — resten beholder jevn plass', () => {
+test('stirrupLegPositions: symmetrisk tildeling — én indre bøyle får ±x, bindere i midten', () => {
+  // Gjennomgangens tilfelle: b = 1000, 7Ø20 (0, ±148,3, ±296,7, ±445), ytre + én indre
+  // (2 bein) + binder (1 bein). Før: indre [−296,7, 0] og binder 296,7.
+  const store = createStore();
+  store.patch('geometry', { b: 1000, h: 600 });
+  store.updateLayer('L1', { count: 7, dia: 20 });
+  store.updateStirrup('S1', { dia: 10, spacing: 200 });
+  store.addStirrup({ dia: 10, spacing: 200, legs: 2 });
+  store.addStirrup({ dia: 8, spacing: 400, legs: 1, kind: 'link' });
+  const s = store.getState();
+  const by = (id) => stirrupLegPositions(s, barGeometry(s)).filter((l) => l.row_id === id).map((l) => l.y);
+  const [a, b] = by('S2');
+  assert.ok(near(a, -b) && near(b, 296.6666666666667), `${a}, ${b}`);
+  assert.deepEqual(by('S3'), [0]);
+
+  // To bindere à 1 bein: symmetrisk om midten.
+  const two = createStore({ geometry: { b: 1000, h: 350 } });
+  two.updateLayer('L1', { dia: 16, count: 5, spacing: 200 });
+  two.updateStirrup('S1', { dia: 10 });
+  two.addStirrup({ kind: 'link', dia: 8, legs: 1 });
+  two.addStirrup({ kind: 'link', dia: 8, legs: 1 });
+  const t = two.getState();
+  const ys = stirrupLegPositions(t, barGeometry(t)).filter((l) => !l.outer).map((l) => l.y);
+  assert.deepEqual(ys, [-200, 200]);
+});
+
+test('stirrupLegPositions: tre indre bøyler — venstre, høyre og den siste om midten', () => {
+  // 1000 bred, 11Ø12 auto i UK; seks automatiske bein. Enhetene utenfra og inn:
+  // S2 venstre (plass 1–2), S3 høyre (5–6), S4 det innerste speilparet (3–4).
+  const store = createStore({ geometry: { b: 1000, h: 400 } });
+  store.updateLayer('L1', { dia: 12, count: 11 });
+  store.updateStirrup('S1', { dia: 10 });
+  store.addStirrup({ dia: 10, legs: 2 });
+  store.addStirrup({ dia: 10, legs: 2 });
+  store.addStirrup({ dia: 10, legs: 2 });
+  const s = store.getState();
+  const legs = stirrupLegPositions(s, barGeometry(s)).filter((l) => !l.outer);
+  const of = (id) => legs.filter((l) => l.row_id === id).map((l) => l.y);
+  assert.ok(of('S2').every((y) => y < 0) && of('S3').every((y) => y > 0));
+  assert.ok(near(of('S4')[0], -of('S4')[1]), `${of('S4')}`);
+  assert.ok(near(of('S2')[0], -of('S3')[1]) && near(of('S2')[1], -of('S3')[0]));
+});
+
+test('stirrupLegPositions: færre ledige jern enn bein — speilparet beholder jevn plass', () => {
   // 3Ø16 auto: hjørnejernene (±447) ligger an mot den ytre bøyla (±460, 13 mm =
-  // (16 + 10)/2) og er tatt av den; bare midtjernet er ledig.
+  // (16 + 10)/2) og er tatt av den; bare midtjernet er ledig. Et speilpar snappes
+  // begge eller ingen (gjennomgangsrunden): med ett ledig jern til to bein står
+  // begge på ±153,33, symmetrisk, i stedet for [0, 153,33].
   const store = createStore({ geometry: { b: 1000, h: 350 } });
   store.updateLayer('L1', { dia: 16, count: 3 });
   store.updateStirrup('S1', { dia: 10 });
   store.addStirrup({ dia: 10, legs: 2 });
   const s = store.getState();
   const inner = stirrupLegPositions(s, barGeometry(s)).filter((l) => l.row_id === 'S2');
-  // Jevnt: ±153,33. Første bein tar midtjernet i 0; det andre finner ingen ledige.
-  assert.equal(inner[0].y, 0);
-  assert.ok(inner[0].snapped);
+  assert.ok(near(inner[0].y, -460 / 3, 1e-9));
   assert.ok(near(inner[1].y, 460 / 3, 1e-9));
-  assert.ok(!inner[1].snapped);
+  assert.ok(!inner[0].snapped && !inner[1].snapped);
 });
 
 test('stirrupLegPositions: ekstra bein i ÉN ytre rad beholder vinduet (uendret)', () => {
@@ -466,27 +510,74 @@ test('store: lag som bytter kant forlater raden; kopi blir egen rad', () => {
   assert.ok(!validate(store.getState()).some((m) => m.code.startsWith('row_with')));
 });
 
-test('store: plate → bred bjelke beholder jernenes plass og får ytre bøyle', () => {
+test('store: plate → bred bjelke — alene i rad beholder c/c, delt rad flettes automatisk', () => {
   const store = createStore();
   store.setSectionType('slab');
   const l1 = store.getState().layers[0];
   store.updateLayer(l1.id, { dia: 16 });
   store.addLayer({ dia: 12, row_with: l1.id });
+  store.addLayer({ dia: 10, edge: 'top' });
   const slab = store.getState();
-  const before = slab.layers.map((l) => barPositions(l, barGeometry(slab), barPlacementOpts(slab)).map((p) => p.y));
-  assert.equal(store.convertSlabToWideBeam().sectionType, 'beam');
+  const topBefore = barPositions(slab.layers[2], barGeometry(slab), barPlacementOpts(slab)).map((p) => p.y);
+  // Standardtilstanden har en parkert bjelke: den erstattes bare med eksplisitt flagg.
+  assert.equal(store.hasParkedBeam(), true);
+  assert.deepEqual(store.convertSlabToWideBeam(), { converted: false, reason: 'parked_beam_exists' });
+  assert.equal(store.getState().sectionType, 'slab', 'ingenting endret uten flagget');
+  const r = store.convertSlabToWideBeam({ overwriteParkedBeam: true });
+  assert.equal(r.converted, true);
+  assert.equal(r.replacedParkedBeam, true);
   const s = store.getState();
+  assert.equal(s.sectionType, 'beam');
   assert.equal(s.geometry.b, 1000);
-  assert.deepEqual(s.layers.map((l) => [l.mode, l.count, l.spacing]), [['bars', 5, 200], ['bars', 4, 200]]);
-  const after = s.layers.map((l) => barPositions(l, barGeometry(s), barPlacementOpts(s)).map((p) => p.y));
-  assert.deepEqual(after, before);
+  // count = round(1000/s) for HVERT lag: arealet per meter er bevart (c200: eksakt).
+  assert.deepEqual(s.layers.map((l) => [l.mode, l.count, l.spacing]),
+    [['bars', 5, undefined], ['bars', 5, undefined], ['bars', 5, 200]]);
+  assert.deepEqual(r.layers.map((l) => [l.id, l.placement, l.auto_reason]),
+    s.layers.map((l, i) => [l.id, i < 2 ? 'auto' : 'cc', i < 2 ? 'shared_row' : null]));
+  r.layers.forEach((l) => assert.ok(Math.abs(l.area_after - l.area_before) < 1e-9));
+  // Laget alene i sin rad ligger der plata tegnet det.
+  const topAfter = barPositions(s.layers[2], barGeometry(s), barPlacementOpts(s)).map((p) => p.y);
+  assert.deepEqual(topAfter, topBefore);
   assert.equal(s.shear.stirrups.length, 1);
   assert.ok(!('kind' in s.shear.stirrups[0]));
+  assert.equal(r.stirrup.spacing, s.shear.stirrups[0].spacing);
+  assert.ok(r.stirrup.spacing <= r.stirrup.sl_max && r.stirrup.spacing % 25 === 0);
   assert.ok(s.stash.slab, 'plata er parkert');
-  assert.equal(store.convertSlabToWideBeam(), null, 'bare fra en plate');
+  assert.deepEqual(store.convertSlabToWideBeam(), { converted: false, reason: 'not_slab' });
   store.setSectionType('slab');
   assert.equal(store.getState().stirrups, undefined);
   assert.deepEqual(store.getState().shear.stirrups, []);
+});
+
+test('store: plate → bred bjelke gir INGEN valideringsfeil for c100/c150/c200 og h = 200/250/300', () => {
+  for (const h of [200, 250, 300]) {
+    for (const sp of [100, 150, 200]) {
+      const store = createStore();
+      store.setSectionType('slab');
+      store.patch('geometry', { h });
+      store.updateLayer(store.getState().layers[0].id, { spacing: sp });
+      const before = layerArea(store.getState().layers[0]);
+      const r = store.convertSlabToWideBeam({ overwriteParkedBeam: true });
+      const s = store.getState();
+      const errors = validate(s).filter((m) => m.severity === 'error').map((m) => m.code);
+      assert.deepEqual(errors, [], `h = ${h}, c${sp}: ${errors}`);
+      const l = r.layers[0];
+      assert.equal(l.count, Math.round(1000 / sp));
+      assert.equal(l.area_before, before);
+      // c/c beholdes bare når rutenettet får plass innenfor bøylen (c200), ellers auto.
+      assert.equal(l.placement, sp === 200 ? 'cc' : 'auto', `h = ${h}, c${sp}`);
+      assert.ok(r.stirrup.spacing <= r.stirrup.sl_max, `h = ${h}: ${r.stirrup.spacing}`);
+    }
+  }
+});
+
+test('store: updateStirrup regner dc på nytt når en rad blir link (Ø_lukket endres uten dia)', () => {
+  const store = createStore();
+  store.updateStirrup('S1', { dia: 8 });
+  const row = store.addStirrup({ dia: 12 });
+  assert.equal(store.getState().layers[0].dc, 35 + 12 + 10);
+  store.updateStirrup(row.id, { kind: 'link' });
+  assert.equal(store.getState().layers[0].dc, 35 + 8 + 10, 'binderen teller ikke i dc');
 });
 
 /* ------------------------------------------------------------------ *

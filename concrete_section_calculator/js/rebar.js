@@ -828,6 +828,89 @@ function legCount(st, kind) {
 }
 
 /**
+ * Hvilken rad som eier hver automatiske beinplass, venstre mot høyre (v6 §1.2,
+ * gjennomgangsrunden). Plassene selv ligger jevnt og symmetrisk om midten; denne
+ * funksjonen bestemmer bare TILDELINGEN, slik at lukkede bøyler blir symmetriske:
+ *
+ * - Lukkede bein (`inner`-rader, og de ekstra beina i den ytre raden) deles ut i
+ *   ENHETER à to bein — én lukket bøyle. Enhetene legges utenfra og inn, vekselvis
+ *   venstre og høyre side, hver som to NABOBEIN (bøyla omslutter jernene mellom
+ *   beina sine). Er antallet enheter odde, tar den siste det innerste speilparet,
+ *   symmetrisk om midten. To indre bøyler → venstre og høyre bøyle (eks. 1:
+ *   [−300, −100] og [100, 300]); én indre bøyle → [−x, +x].
+ * - Enkeltbein — alle bein i `link`-rader og det odde beinet i en rad med odde
+ *   antall — går til de MIDTERSTE plassene, nærmest midten først (ved likhet:
+ *   venstre først), i radrekkefølge. Flere bindere blir dermed symmetriske om midten.
+ *
+ * MÅLT før: tildelingen var sammenhengende fra venstre i radrekkefølge, og én indre
+ * bøyle sammen med en binder (b = 1000, 7Ø20) ga den indre bøyla beina
+ * [−296,7, 0] og binderen 296,7 — en lukket bøyle som bare dekket venstre halvdel.
+ *
+ * Med bare ÉN rad som har automatiske bein (alle tilstander fra før v6) eier den
+ * alle plassene, uansett regel — de gamle beina er uendret.
+ *
+ * @returns {number[]} radindeks per plass, venstre mot høyre
+ */
+function autoLegSlotOwners(rows, outerIdx, manualOf) {
+  const pairs = [];
+  const units = [];
+  const singles = [];
+  rows.forEach((st, i) => {
+    if (manualOf(st)) return;
+    const kind = stirrupKind(st, i);
+    const n = legCount(st, kind);
+    const extra = i === outerIdx ? n - 2 : n;
+    if (extra <= 0) return;
+    if (kind === 'link') {
+      for (let k = 0; k < extra; k++) singles.push(i);
+      return;
+    }
+    // Den ytre radens ekstra bein er ikke egne bøyler, men flere bein i den samme
+    // lukkede bøyla langs omkretsen: de legges som SPEILPAR ytterst (ett bein på hver
+    // side), slik at den ytre bøyla er symmetrisk for seg.
+    const target = i === outerIdx ? pairs : units;
+    for (let k = 0; k < Math.floor(extra / 2); k++) target.push(i);
+    if (extra % 2 === 1) singles.push(i);
+  });
+  const U = units.length;
+  const C = singles.length;
+  const N = 2 * pairs.length + 2 * U + C;
+  const owners = new Array(N).fill(-1);
+  let L = 0;
+  let R = N - 1;
+  pairs.forEach((rowIdx) => {
+    owners[L] = rowIdx;
+    owners[R] = rowIdx;
+    L += 1;
+    R -= 1;
+  });
+  units.forEach((rowIdx, k) => {
+    if (k === U - 1 && U % 2 === 1) {
+      // Det innerste speilparet: én plass på hver side av midtblokken.
+      owners[L] = rowIdx;
+      owners[R] = rowIdx;
+      L += 1;
+      R -= 1;
+    } else if (k % 2 === 0) {
+      owners[L] = rowIdx;
+      owners[L + 1] = rowIdx;
+      L += 2;
+    } else {
+      owners[R] = rowIdx;
+      owners[R - 1] = rowIdx;
+      R -= 2;
+    }
+  });
+  // Midtblokken: plassene som er igjen, nærmest midten først.
+  const mid = (N - 1) / 2;
+  const free = [];
+  for (let j = 0; j < N; j++) if (owners[j] === -1) free.push(j);
+  free.sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid) || a - b);
+  singles.forEach((rowIdx, k) => { owners[free[k]] = rowIdx; });
+  return owners;
+}
+
+/**
  * ENESTE kilde til bøylebeinenes posisjoner (v6 §1.2) — figuren, payloadens
  * `leg_y` og `s_t`-kontrollen leser alle herfra.
  *
@@ -835,8 +918,9 @@ function legCount(st, kind) {
  * - De AUTOMATISKE indre beina — den ytre radens bein utover to, pluss alle
  *   bein i `inner`/`link`-rader uten `leg_y` — fordeles jevnt mellom
  *   ytterbeina, SAMLET for alle rader: `pitch = innerW/(antall + 1)`. Plassene
- *   deles ut til radene i tilstandsrekkefølge, sammenhengende fra venstre (to
- *   indre bøyler med to bein hver får plass 1–2 og 3–4).
+ *   deles ut SYMMETRISK etter `autoLegSlotOwners` (lukkede bøyler som nabopar
+ *   utenfra og inn, vekselvis venstre/høyre; enkeltbein og bindere i midten).
+ *   Snappingen går fortsatt venstre mot høyre over plassene.
  * - Hvert automatisk bein snappes til nærmeste lengdejern i den YTTERSTE raden
  *   i underkant (jernene med lavest `z`, og raden de hører til), aldri til et
  *   jern et annet bein allerede har tatt. Bein i `inner`/`link`-rader går til
@@ -875,15 +959,7 @@ export function stirrupLegPositions(state = {}, geometry) {
 
   const manualOf = (st) => (Array.isArray(st && st.leg_y) ? st.leg_y.map((v) => num(v)) : null);
 
-  // Plassene for automatiske bein, i tilstandsrekkefølge.
-  const slots = [];
-  rows.forEach((st, i) => {
-    if (manualOf(st)) return;
-    const kind = stirrupKind(st, i);
-    const n = legCount(st, kind);
-    const extra = i === outerIdx ? n - 2 : n;
-    for (let k = 0; k < extra; k++) slots.push(i);
-  });
+  const slots = autoLegSlotOwners(rows, outerIdx, manualOf);
 
   // Jernene beina kan snappe til. Samme koordinater som payloaden og figuren.
   const layers = state.layers || [];
@@ -913,8 +989,12 @@ export function stirrupLegPositions(state = {}, geometry) {
   const auto = [];
   if (slots.length && innerW > 0) {
     const pitch = innerW / (slots.length + 1);
-    slots.forEach((rowIdx, j) => {
-      const even = y0 + (j + 1) * pitch;
+    const evenAt = (j) => y0 + (j + 1) * pitch;
+    // Nærmeste ledige jern for plass `j`, eller `null`. `extraTaken` er et jern
+    // speilmaken nettopp har valgt (ikke skrevet i `taken` ennå).
+    const findSnap = (j, extraTaken) => {
+      const rowIdx = slots[j];
+      const even = evenAt(j);
       const dia = Math.max(0, Number(rows[rowIdx].dia) || 0);
       const touch = hookable.reduce((mx, p) => Math.max(mx, (p.dia + dia) / 2), 0);
       // Et bein i en `inner`/`link`-rad omfar et jern — det er det en lukket indre
@@ -931,16 +1011,43 @@ export function stirrupLegPositions(state = {}, geometry) {
         // 11 mm fra ytterbeina, og to bein som byttet side).
         if (wraps && (Math.abs(bar.y - y0) <= (bar.dia + frameDia) / 2 + 1e-6
           || Math.abs(bar.y - y1) <= (bar.dia + frameDia) / 2 + 1e-6)) continue;
+        if (extraTaken !== null && Math.abs(bar.y - extraTaken) < 1e-9) continue;
         const d = Math.abs(bar.y - even);
         if (d < best && !taken.some((y) => Math.abs(y - bar.y) < 1e-9)) {
           best = d;
           snap = bar.y;
         }
       }
-      const y = snap === null ? even : snap;
-      taken.push(y);
-      auto.push({ rowIdx, y, snapped: snap !== null });
-    });
+      return snap;
+    };
+    // SPEILPAR, utenfra og inn, og midtplassen til slutt (gjennomgangsrunden). Et par
+    // snappes BEGGE eller INGEN av dem: finnes det bare ett ledig jern til to bein, ville
+    // det ene beinet omfart et jern og det andre stått i tom betong, og bøyla blitt
+    // skjev. Nå står begge på sin jevne, symmetriske plass. MÅLT før: 3Ø16 og én indre
+    // bøyle ga beina [0, 153,3]; nå [−153,3, 153,3].
+    //
+    // Med symmetriske jern og vinduet til en ytre rad (alle tilstander fra før v6) kan
+    // to plasser aldri konkurrere om samme jern (vinduet er < pitch/2), og et jern finnes
+    // for den ene plassen nøyaktig når speilet finnes for den andre — så de gamle beina
+    // er uendret.
+    const result = new Array(slots.length);
+    const n = slots.length;
+    for (let j = 0; j < Math.floor(n / 2); j++) {
+      const k = n - 1 - j;
+      const a = findSnap(j, null);
+      const b2 = a === null ? null : findSnap(k, a);
+      const both = a !== null && b2 !== null;
+      result[j] = { y: both ? a : evenAt(j), snapped: both };
+      result[k] = { y: both ? b2 : evenAt(k), snapped: both };
+      taken.push(result[j].y, result[k].y);
+    }
+    if (n % 2 === 1) {
+      const j = (n - 1) / 2;
+      const s = findSnap(j, null);
+      result[j] = { y: s === null ? evenAt(j) : s, snapped: s !== null };
+      taken.push(result[j].y);
+    }
+    slots.forEach((rowIdx, j) => auto.push({ rowIdx, y: result[j].y, snapped: result[j].snapped }));
   } else {
     // Ingen bredde å fordele over: beina står i midten, usnappet. Figuren
     // tegner dem ikke (den krever `innerW > 0`), men tallene finnes.
