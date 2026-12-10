@@ -267,6 +267,87 @@ test('stirrupLegPositions: flere rader — samlet jevn fordeling, sammenhengende
   assert.ok(s3.every((l) => l.manual));
 });
 
+test('stirrupLegPositions: indre bein og bindere omfar nærmeste ledige jern, uten vindu', () => {
+  // 1000 bred, Ø16 c200 (5 stk: 0, ±200, ±400) i UK, ytre + indre (2 bein) + binder
+  // (1 bein): tre automatiske bein, pitch = 920/4 = 230 → −230, 0, 230. Hvert går
+  // til nærmeste ledige jern: −200, 0, 200 — 30 mm unna, utenfor det gamle vinduet
+  // min(pitch/2, 1,5·(16 + 10)/2) = 19,5 mm.
+  const store = createStore({ geometry: { b: 1000, h: 350 } });
+  store.updateLayer('L1', { dia: 16, count: 5, spacing: 200 });
+  store.updateStirrup('S1', { dia: 10, spacing: 200 });
+  store.addStirrup({ dia: 10, spacing: 200, legs: 2 });
+  store.addStirrup({ kind: 'link', dia: 10, spacing: 200, legs: 1 });
+  const s = store.getState();
+  const legs = stirrupLegPositions(s, barGeometry(s));
+  assert.deepEqual(legs.filter((l) => l.row_id === 'S2').map((l) => l.y), [-200, 0]);
+  assert.deepEqual(legs.filter((l) => l.row_id === 'S3').map((l) => l.y), [200]);
+  assert.ok(legs.filter((l) => !l.outer).every((l) => l.snapped));
+});
+
+test('stirrupLegPositions: færre ledige jern enn bein — resten beholder jevn plass', () => {
+  // 3Ø16 auto: hjørnejernene (±447) ligger an mot den ytre bøyla (±460, 13 mm =
+  // (16 + 10)/2) og er tatt av den; bare midtjernet er ledig.
+  const store = createStore({ geometry: { b: 1000, h: 350 } });
+  store.updateLayer('L1', { dia: 16, count: 3 });
+  store.updateStirrup('S1', { dia: 10 });
+  store.addStirrup({ dia: 10, legs: 2 });
+  const s = store.getState();
+  const inner = stirrupLegPositions(s, barGeometry(s)).filter((l) => l.row_id === 'S2');
+  // Jevnt: ±153,33. Første bein tar midtjernet i 0; det andre finner ingen ledige.
+  assert.equal(inner[0].y, 0);
+  assert.ok(inner[0].snapped);
+  assert.ok(near(inner[1].y, 460 / 3, 1e-9));
+  assert.ok(!inner[1].snapped);
+});
+
+test('stirrupLegPositions: ekstra bein i ÉN ytre rad beholder vinduet (uendret)', () => {
+  // Ytre bøyle med 4 bein: ±153,33 ligger 46,7 mm fra nærmeste jern (±200) — utenfor
+  // vinduet min(pitch/2, 19,5) — og står der de står, som før v6.
+  const store = createStore({ geometry: { b: 1000, h: 350 } });
+  store.updateLayer('L1', { dia: 16, count: 5, spacing: 200 });
+  store.updateStirrup('S1', { dia: 10, legs: 4 });
+  const s = store.getState();
+  const legs = stirrupLegPositions(s, barGeometry(s));
+  assert.ok(near(legs[1].y, -460 / 3) && near(legs[2].y, 460 / 3), `${legs.map((l) => l.y)}`);
+  assert.ok(!legs[1].snapped && !legs[2].snapped);
+});
+
+test('validate: s_l,max med flere rader — advarsel når en annen rad bærer, feil når ingen gjør', () => {
+  // 400 × 600 med 3Ø25: d = 542,5 ⇒ s_l,max = 406,9 mm. Samme regel som motorens
+  // `_stirrup_rows`: en rad over grensa holdes utenfor V_Rd,s når en annen rad
+  // (s > 0, f_ywk satt) oppfyller den.
+  const store = createStore({ geometry: { b: 400, h: 600 } });
+  store.updateLayer('L1', { dia: 25, count: 3 });
+  store.updateStirrup('S1', { dia: 10, spacing: 150 });
+  store.addStirrup({ kind: 'link', dia: 8, spacing: 450, legs: 1 });
+  const pick = (st) => validate(st).filter((m) => /stirrup_(row_)?spacing/.test(m.code))
+    .map((m) => [m.code, m.severity, m.field]);
+  assert.deepEqual(pick(store.getState()),
+    [['stirrup_row_spacing_ignored', 'warning', 'shear.stirrups.1.spacing']]);
+
+  // Begge radene over grensa: ingen rad bærer — motoren teller alle og kontrollen
+  // feiler, så det er den blokkerende feilen, én per rad.
+  store.updateStirrup('S1', { spacing: 450 });
+  assert.deepEqual(pick(store.getState()), [
+    ['stirrup_spacing_exceeds_max', 'error', 'shear.stirrups.0.spacing'],
+    ['stirrup_spacing_exceeds_max', 'error', 'shear.stirrups.1.spacing'],
+  ]);
+
+  // En rad uten f_ywk kan ikke bære (motoren: `usable`), så den andre er alene om
+  // kravet, og dens brudd er en feil.
+  store.updateStirrup('S1', { spacing: 150, fywk: 0 });
+  assert.ok(pick(store.getState()).some(([c, sev, f]) => c === 'stirrup_spacing_exceeds_max'
+    && sev === 'error' && f === 'shear.stirrups.1.spacing'));
+});
+
+test('validate: ÉN rad i enkelt oppsett — s_l,max er fortsatt en sperre (uendret)', () => {
+  const store = createStore({ geometry: { b: 400, h: 600 } });
+  store.updateLayer('L1', { dia: 25, count: 3 });
+  store.updateStirrup('S1', { dia: 10, spacing: 450 });
+  const msgs = validate(store.getState()).filter((m) => /stirrup_(row_)?spacing/.test(m.code));
+  assert.deepEqual(msgs.map((m) => [m.code, m.severity]), [['stirrup_spacing_exceeds_max', 'error']]);
+});
+
 test('validate: nøyaktig én ytre rad, beinregler og leg_y', () => {
   const base = createStore().getState();
   const st = (p) => ({ id: 'S', dia: 10, spacing: 150, legs: 2, fywk: 500, alpha: 90, ...p });

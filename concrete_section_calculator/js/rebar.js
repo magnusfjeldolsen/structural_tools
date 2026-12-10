@@ -838,10 +838,14 @@ function legCount(st, kind) {
  *   deles ut til radene i tilstandsrekkefølge, sammenhengende fra venstre (to
  *   indre bøyler med to bein hver får plass 1–2 og 3–4).
  * - Hvert automatisk bein snappes til nærmeste lengdejern i den YTTERSTE raden
- *   i underkant (jernene med lavest `z`, og raden de hører til), innenfor
- *   `min(pitch/2, 1,5·(Ø_jern + Ø_bøyle)/2)` og aldri til et jern et annet bein
- *   allerede har tatt — nøyaktig regelen `stirrupGeometry` hadde for `legs > 2`,
- *   flyttet hit så tegning og tall ikke kan være uenige.
+ *   i underkant (jernene med lavest `z`, og raden de hører til), aldri til et
+ *   jern et annet bein allerede har tatt. Bein i `inner`/`link`-rader går til
+ *   nærmeste ledige jern UTEN avstandsgrense (beinet omfar jernet); hjørnejern
+ *   som ligger an mot den ytre bøyla regnes som tatt av den. Finnes det færre
+ *   ledige jern enn bein, beholder resten sin jevne plass. De ekstra beina i en
+ *   ytre rad med `legs > 2` snappes bare innenfor
+ *   `min(pitch/2, 1,5·(Ø_jern + Ø_bøyle)/2)` — nøyaktig regelen `stirrupGeometry`
+ *   hadde, flyttet hit så tegning og tall ikke kan være uenige.
  * - `leg_y` overstyrer ALLE bein i sin rad.
  *
  * Med én rad og `legs > 2` gir dette bit for bit de beina figuren tegnet før.
@@ -913,9 +917,20 @@ export function stirrupLegPositions(state = {}, geometry) {
       const even = y0 + (j + 1) * pitch;
       const dia = Math.max(0, Number(rows[rowIdx].dia) || 0);
       const touch = hookable.reduce((mx, p) => Math.max(mx, (p.dia + dia) / 2), 0);
+      // Et bein i en `inner`/`link`-rad omfar et jern — det er det en lukket indre
+      // bøyle og en binder ER til for — så det går ALLTID til nærmeste ledige jern,
+      // uten avstandsvindu. Vinduet gjelder bare de ekstra beina i en ytre rad med
+      // `legs > 2` (dagens regel, uendret: gamle tilstander tegnes som før).
+      const wraps = stirrupKind(rows[rowIdx], rowIdx) !== 'outer';
       let snap = null;
-      let best = Math.min(pitch / 2, 1.5 * touch);
+      let best = wraps ? Infinity : Math.min(pitch / 2, 1.5 * touch);
       for (const bar of hookable) {
+        // Et hjørnejern som ligger an mot den ytre bøylas bein, er allerede omfart av
+        // den — det er «brukt». Uten dette ville et indre bein uten vindu vandret ut
+        // til hjørnet (MÅLT: 2Ø12 i ±449 og fire indre bein ga bein i −449 og +449,
+        // 11 mm fra ytterbeina, og to bein som byttet side).
+        if (wraps && (Math.abs(bar.y - y0) <= (bar.dia + frameDia) / 2 + 1e-6
+          || Math.abs(bar.y - y1) <= (bar.dia + frameDia) / 2 + 1e-6)) continue;
         const d = Math.abs(bar.y - even);
         if (d < best && !taken.some((y) => Math.abs(y - bar.y) < 1e-9)) {
           best = d;
