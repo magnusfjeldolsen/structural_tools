@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { buildPayload } from '../js/payload.js';
+import { validate as validateState } from '../js/section.js';
 import { fromDocument } from '../js/serialize.js';
 import { createStore } from '../js/store.js';
 import { drawSection, sectionViewBox, stirrupRowsGeometry } from '../js/section-draw.js';
@@ -22,7 +23,7 @@ import {
   shearDetailingRows, shearRowLines, shearRowsMode, SHEAR_ROW_COLUMNS, shearRowCells,
 } from '../js/results.js';
 import {
-  EXAMPLE_FILES, SHORTHAND_HELP, STIRRUP_LEGS_HELP, applyShorthand, barsText, stirrupLegsText, exampleUrl, layerRowHtml, parseShorthand, planShorthand, shearPanel, shearRowsHtml,
+  EXAMPLE_FILES, SHORTHAND_HELP, STIRRUP_LEGS_HELP, applyShorthand, barsText, issueFlags, wideBeamSummary, issueTarget, stirrupLegsText, validationDetail, exampleUrl, layerRowHtml, parseShorthand, planShorthand, shearPanel, shearRowsHtml,
   shorthandOf, shorthandPreview, validationWhere,
 } from '../js/ui.js';
 import { corpusLines, parseShorthandMaster } from './shorthand-master.mjs';
@@ -438,6 +439,38 @@ test('bøyleradene: bein-tekst uten å summere ulik c/c, hjelpetekst per type, A
   assert.doesNotMatch(src, /alle\s+\/\/\s*rader er enige|krever bare at alle\s*\n?\s*\/\/\s*rader/);
 });
 
+test('valideringsmeldingene: tall i teksten, og lenke/markering til laget eller bøyleraden', () => {
+  const s = createStore();
+  s.patch('geometry', { b: 1000, h: 350 });
+  for (const l of s.getState().layers) s.removeLayer(l.id);
+  const a = s.addLayer({ mode: 'bars', dia: 16, count: 4, spacing: 200, edge: 'bottom' });
+  s.addLayer({ mode: 'bars', dia: 12, count: 4, spacing: 210, edge: 'bottom', row_with: a.id });
+  let st = s.getState();
+  const close = validateState(st).find((i) => i.code === 'row_bars_too_close');
+  assert.ok(close, 'modellen melder kollisjonen');
+  assert.match(validationDetail(close, st), /Ø\d+ \(L\d+\) and Ø\d+ \(L\d+\) overlap by [\d.]+ mm, EC2 8\.2\(2\) needs 21\.0 mm/);
+  const t = issueTarget(close, st);
+  assert.equal(t.kind, 'layer');
+  assert.ok(st.layers.some((l) => l.id === t.id));
+  assert.equal(issueFlags(validateState(st), st).get(`layer:${t.id}`), 'error');
+
+  // Bøylene: A_sw/s under minimum, s over s_l,max — tallene fra modellens melding.
+  s.updateStirrup(st.shear.stirrups[0].id, { dia: 6, spacing: 400 });
+  st = s.getState();
+  const issues = validateState(st);
+  const asw = issues.find((i) => i.code === 'asw_below_minimum');
+  assert.ok(asw, JSON.stringify(issues.map((i) => i.code)));
+  assert.match(validationDetail(asw, st), /^A_sw\/s = [\d.]+ mm²\/mm, minimum [\d.]+ mm²\/mm \(EC2 9\.2\.2\(5\)\)$/);
+  assert.deepEqual(issueTarget(asw, st), { kind: 'shear', id: '' });
+  const sl = issues.find((i) => i.code === 'stirrup_spacing_exceeds_max');
+  if (sl) {
+    assert.match(validationDetail(sl, st), /^s = 400 mm > s_l,max = 0\.75·d = [\d.]+ mm \(EC2 9\.2\.2\(6\)\)$/);
+    assert.equal(issueTarget(sl, st).kind, 'stirrup');
+  }
+  // En kode uten tall i oppskriften gir ingen detalj (den generelle teksten står alene).
+  assert.equal(validationDetail({ code: 'invalid_height', message: 'h må være > 0' }, st), '');
+});
+
 test('det første klikket etter et felt: omtegning venter mens en knapp holdes nede', () => {
   const src = readFileSync(here('../js/ui.js'), 'utf8');
   const render = src.slice(src.indexOf('  function render() {'), src.indexOf('  function renderAll() {'));
@@ -513,10 +546,22 @@ test('«Calculate as wide beam»: plata blir en bjelke med samme jernposisjoner 
   if (s.getState().sectionType !== 'slab') return; // storen uten typebytte-API: dekket av store-testene
   const before = drawSection(s.getState());
   assert.ok(before.length > 0);
-  s.convertSlabToWideBeam();
+  // Standardbjelka ble parkert ved typebyttet: storen nekter uten samtykke (UI-et spør).
+  const refused = s.convertSlabToWideBeam();
+  assert.deepEqual(refused, { converted: false, reason: 'parked_beam_exists' });
+  assert.equal(s.getState().sectionType, 'slab', 'ingenting endret');
+  const res = s.convertSlabToWideBeam({ overwriteParkedBeam: true });
   const st = s.getState();
   assert.equal(st.sectionType, 'beam');
   assert.equal(st.shear.stirrups.length, 1);
+  const text = wideBeamSummary(res);
+  assert.match(text, /^Converted to a 1000 mm wide beam \(replaced the earlier beam\): /);
+  for (const l of res.layers) assert.ok(text.includes(`${l.id}: Ø${l.dia} c/c ${l.spacing_before} → ${l.count} bar`), text);
+  assert.match(text, new RegExp(`outer stirrup Ø${res.stirrup.dia} c/c ${res.stirrup.spacing}`));
+  assert.equal(wideBeamSummary({ converted: false }), '');
+  assert.match(wideBeamSummary({ converted: true, layers: [{ id: 'L1', dia: 12, spacing_before: 150, count: 7,
+    area_before: 754, area_after: 792, placement: 'auto', auto_reason: 'does_not_fit' }] }),
+  /L1: Ø12 c\/c 150 → 7 bars \(A_s \+5 %, c\/c does not fit inside the stirrup → auto spacing\)/);
 });
 
 /* ------------------------------------------------------------------ *

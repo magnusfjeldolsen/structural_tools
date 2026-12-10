@@ -297,6 +297,28 @@ export const STIRRUP_LEGS_HELP = Object.freeze({
   link: '1 leg per link',
 });
 
+/**
+ * Kvitteringen etter «Calculate as wide beam», fra storens svar: hvert lag (antall
+ * jern, arealendring, c/c beholdt eller automatisk og hvorfor) og bøylen som ble lagt
+ * til. Avrundingen til hele jern endrer arealet — det skal stå, ikke skje i det stille.
+ */
+export function wideBeamSummary(res = {}) {
+  if (!res.converted) return '';
+  const why = { shared_row: 'shared row → auto-interleaved', does_not_fit: 'c/c does not fit inside the stirrup → auto spacing' };
+  const parts = (res.layers || []).map((l) => {
+    const pct = l.area_before > 0 ? ((l.area_after - l.area_before) / l.area_before) * 100 : 0;
+    const area = Math.abs(pct) < 0.05 ? 'same area' : `A_s ${pct > 0 ? '+' : '−'}${fmtNumber(Math.abs(pct), 0)} %`;
+    const place = l.placement === 'cc' ? `at c/c ${fmtNumber(l.spacing_before, 0)}` : (why[l.auto_reason] || 'auto spacing');
+    return `${l.id}: Ø${fmtNumber(l.dia, 0)} c/c ${fmtNumber(l.spacing_before, 0)} → ${barsText(l.count)} (${area}, ${place})`;
+  });
+  const st = res.stirrup;
+  const stirrup = st ? `outer stirrup Ø${fmtNumber(st.dia, 0)} c/c ${fmtNumber(st.spacing, 0)}`
+    + (st.sl_max ? ` (s_l,max = ${fmtNumber(st.sl_max, 0)} mm)` : '') : '';
+  return `Converted to a 1000 mm wide beam${res.replacedParkedBeam ? ' (replaced the earlier beam)' : ''}: `
+    + [...parts, stirrup].filter(Boolean).join('; ')
+    + '. Inner stirrups are not added — see the s_t check. Switch to Slab to get the slab back.';
+}
+
 /** «1 bar» / «5 bars». */
 export function barsText(n) {
   return `${n} bar${Number(n) === 1 ? '' : 's'}`;
@@ -872,6 +894,86 @@ export function validationWhere(issue, state = {}) {
     return st ? ` <span class="opacity-75">(stirrup row ${esc(st.id)})</span>` : '';
   }
   return '';
+}
+
+/**
+ * Hvilket lag / hvilken bøylerad en valideringsmelding gjelder, lest av feltstien
+ * (`layers.2.count` → laget, `shear.stirrups.1.legs` → bøyleraden, `shear.stirrups`
+ * → bøyleboksen). `null` når meldingen ikke peker på noe i armeringen.
+ */
+export function issueTarget(issue, state = {}) {
+  const path = String(issue?.field || '');
+  let m = path.match(/^layers\.(\d+)\b/);
+  if (m) {
+    const l = (state.layers || [])[Number(m[1])];
+    return l ? { kind: 'layer', id: l.id } : null;
+  }
+  m = path.match(/^shear\.stirrups\.(\d+)\b/);
+  if (m) {
+    const st = ((state.shear || {}).stirrups || [])[Number(m[1])];
+    return st ? { kind: 'stirrup', id: st.id } : null;
+  }
+  if (path === 'shear.stirrups') return { kind: 'shear', id: '' };
+  return null;
+}
+
+/**
+ * Tallene bak en valideringsmelding, på engelsk: «Ø12 (L3) and Ø16 (L2) have 14.0 mm
+ * clear, EC2 8.2(2) needs 21.0 mm», «A_sw/s 0.524 < minimum 0.600 mm²/mm» osv.
+ *
+ * `CODE_MESSAGES` er generell («bars in a row are too close»), og `validate()` svarer
+ * på norsk — men MED tallene. For radkodene regnes tallene på nytt med de samme
+ * modellfunksjonene (`rowClearance`, som `rowSpacingIssues` i section.js); for
+ * bøylekodene leses de ut av modellens melding, fordi den er eneste kilde til
+ * s_l,max og s_t,max uten å regne d på nytt her. Finnes ikke tallene, er svaret tomt
+ * og meldingen er den generelle, som før.
+ */
+export function validationDetail(issue, state = {}) {
+  if (!issue) return '';
+  const msg = String(issue.message || '');
+  const nums = (re) => [...msg.matchAll(re)].map((x) => Number(x[1])).filter(Number.isFinite);
+  const t = issueTarget(issue, state);
+  switch (issue.code) {
+    case 'row_bars_too_close': {
+      const c = t && t.kind === 'layer' ? rowClearance(state, t.id) : null;
+      return c && c.worst ? clearanceText(c.worst, c.failing) : '';
+    }
+    case 'row_bars_outside_stirrup': {
+      const c = t && t.kind === 'layer' ? rowClearance(state, t.id) : null;
+      return c && c.outside ? `the outer ${barName(c.outside.bar)} is ${fmtNumber(c.outside.over, 1)} mm outside the stirrup's inner face` : '';
+    }
+    case 'asw_below_minimum': {
+      if (/N\/mm/.test(msg) && !/mm²/.test(msg)) {
+        const v = nums(/(\d+(?:\.\d+)?) N\/mm/g);
+        return v.length >= 2 ? `Σ A_sw/s·f_ywk = ${fmtNumber(v[0], 1)} N/mm, minimum 0.08·√f_ck·b_w = ${fmtNumber(v[1], 1)} N/mm (EC2 9.2.2(5))` : '';
+      }
+      const v = nums(/(\d+(?:\.\d+)?) mm²\/mm/g);
+      return v.length >= 2 ? `A_sw/s = ${fmtNumber(v[0], 3)} mm²/mm, minimum ${fmtNumber(v[1], 3)} mm²/mm (EC2 9.2.2(5))` : '';
+    }
+    case 'stirrup_spacing_exceeds_max':
+    case 'stirrup_row_spacing_ignored': {
+      const v = nums(/(\d+(?:\.\d+)?) mm/g);
+      return v.length >= 2 ? `s = ${fmtNumber(v[0], 0)} mm > s_l,max = 0.75·d = ${fmtNumber(v[1], 1)} mm (EC2 9.2.2(6))` : '';
+    }
+    case 'stirrup_legs_spacing_exceeds_max': {
+      const v = nums(/(\d+(?:\.\d+)?) mm/g);
+      return v.length >= 2 ? `largest gap between legs ${fmtNumber(v[0], 1)} mm > s_t,max = ${fmtNumber(v[1], 1)} mm (EC2 9.2.2(8))` : '';
+    }
+    default:
+      return '';
+  }
+}
+
+/** Lag-id og bøylerad-id → alvorlighet, for å markere radene i skjemaet. */
+export function issueFlags(issues = [], state = {}) {
+  const out = new Map();
+  for (const i of issues) {
+    const t = issueTarget(i, state);
+    if (!t || !t.id) continue;
+    const key = `${t.kind}:${t.id}`;
+    if (out.get(key) !== 'error') out.set(key, i.severity === 'error' ? 'error' : 'warning');
+  }
+  return out;
 }
 
 /**
@@ -3292,6 +3394,8 @@ export function createUI(deps) {
    * omtegningen hele poenget.
    */
   let stirrupEditInFlight = false;
+  /** Hva «Calculate as wide beam» gjorde (`wideBeamSummary`); står til den lukkes. */
+  let conversionNote = '';
 
   function renderStirrups() {
     const host = $('#stirrups');
@@ -3329,7 +3433,15 @@ export function createUI(deps) {
       const toBeam = host.querySelector('#slab-to-beam');
       if (toBeam) {
         toBeam.onclick = () => {
-          store.convertSlabToWideBeam();
+          let res = store.convertSlabToWideBeam();
+          // En parkert bjelke (fra før brukeren byttet til Slab) erstattes bare etter
+          // spørsmål — storen nekter ellers, så den ikke forsvinner i det stille.
+          if (res && res.converted === false && res.reason === 'parked_beam_exists') {
+            if (!window.confirm('You already have a beam from before you switched to Slab. '
+              + 'Replace it with a 1000 mm wide beam made from this slab? (The slab is kept.)')) return;
+            res = store.convertSlabToWideBeam({ overwriteParkedBeam: true });
+          }
+          conversionNote = res && res.converted ? wideBeamSummary(res) : '';
           invalidate();
           render();
         };
@@ -4239,8 +4351,65 @@ export function createUI(deps) {
       return `<div class="flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px] ${
         isError ? 'border-rose-600/50 bg-rose-950/30 text-rose-200' : 'border-amber-600/50 bg-amber-950/30 text-amber-200'
       }"><span>${isError ? '✕' : '⚠'}</span><span>${esc(messageForCode(i.code, i.message))}${
-        validationWhere(i, s)}</span></div>`;
+        detailHtml(i, s)}${gotoHtml(i, s)}</span></div>`;
     }).join('');
+  }
+
+  /** «— Ø12 (L3) and Ø16 (L2) have 14.0 mm clear …» etter den generelle teksten. */
+  function detailHtml(i, s) {
+    const d = validationDetail(i, s);
+    return d ? ` <span class="opacity-90">— ${esc(d)}.</span>` : '';
+  }
+
+  /**
+   * Lenke til laget/bøyleraden meldingen gjelder (rull dit og blink). Uten mål:
+   * `validationWhere` som før.
+   */
+  function gotoHtml(i, s) {
+    const t = issueTarget(i, s);
+    if (!t) return validationWhere(i, s);
+    const text = t.kind === 'layer' ? `layer ${t.id}` : t.kind === 'stirrup' ? `stirrup row ${t.id}` : 'stirrups';
+    return ` <button type="button" class="underline decoration-dotted underline-offset-2 hover:text-white" `
+      + `data-goto-kind="${t.kind}" data-goto-id="${esc(t.id)}" title="Show it in the form">(${esc(text)} ↗)</button>`;
+  }
+
+  /** Elementet i skjemaet et mål peker på. */
+  function targetElement(kind, id) {
+    if (kind === 'layer') return document.querySelector(`[data-open="${CSS.escape(id)}"]`)?.closest('.lrow') || null;
+    if (kind === 'stirrup') return document.querySelector(`[data-stirrup-row="${CSS.escape(id)}"]`);
+    if (kind === 'shear') return $('#stirrups');
+    return null;
+  }
+
+  /**
+   * Markerer radene meldingene gjelder (rød/gul ramme), på DOM-en som står — så det
+   * virker også mens en bøylerad redigeres og ikke bygges om (`stirrupEditInFlight`).
+   */
+  function markIssueRows(s) {
+    const flags = issueFlags(validate(s), s);
+    for (const el of $('[data-issue]')) { el.removeAttribute('data-issue'); el.classList.remove('issue-error', 'issue-warning'); }
+    for (const [key, sev] of flags) {
+      const at = key.indexOf(':');
+      const el = targetElement(key.slice(0, at), key.slice(at + 1));
+      if (!el) continue;
+      el.setAttribute('data-issue', sev);
+      el.classList.add(sev === 'error' ? 'issue-error' : 'issue-warning');
+    }
+  }
+
+  function setupValidationLinks() {
+    document.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('[data-goto-kind]');
+      if (!btn) return;
+      const { gotoKind: kind, gotoId: id } = btn.dataset;
+      // Bøylene ligger i en sammenfoldbar boks; den må være åpen for å kunne vises.
+      if (kind !== 'layer') { const box = $('#adv-shear'); if (box) box.open = true; }
+      const el = targetElement(kind, id);
+      if (!el) return;
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      el.classList.add('issue-flash');
+      setTimeout(() => el.classList.remove('issue-flash'), 1600);
+    });
   }
 
   /**
@@ -4994,6 +5163,16 @@ export function createUI(deps) {
 
     renderLayers();
     renderStirrups();
+    const conv = $('#convert-note');
+    if (conv) {
+      conv.innerHTML = conversionNote
+        ? `<div class="flex items-start gap-2 rounded-lg border border-sky-600/50 bg-sky-950/30 px-3 py-2">`
+          + `<span class="flex-1">${esc(conversionNote)}</span>`
+          + `<button type="button" id="convert-note-close" class="text-slate-400 hover:text-white" title="Dismiss">✕</button></div>`
+        : '';
+      const x = conv.querySelector('#convert-note-close');
+      if (x) x.onclick = () => { conversionNote = ''; render(); };
+    }
     renderCombos();
 
     const shearSum = $('#shear-summary');
@@ -5113,6 +5292,7 @@ export function createUI(deps) {
     // boks bare fordi de ble lagt inn utenom UI-et.
     openBoxes(boxesAlwaysOpen(s));
     renderValidation();
+    markIssueRows(s);
     renderResult();
     renderBottomBar();
     renderButtons();
@@ -5556,6 +5736,7 @@ export function createUI(deps) {
       setupFields();
       setupShorthand();
       setupDeferredRender();
+      setupValidationLinks();
       setupShear();
       setupCombos();
       setupDocIO();
