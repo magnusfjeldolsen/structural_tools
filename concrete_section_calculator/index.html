@@ -887,9 +887,15 @@
      om `Alt+E` og `Escape`. En hjelpetekst er den eneste dokumentasjonen ingen
      test leser, med mindre den er avledet. Nå er den avledet. -->
 <div id="help" class="hidden fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-6">
-  <div class="max-w-lg w-full rounded-xl border border-slate-600 bg-slate-800 p-5 space-y-3">
-    <div class="flex items-center"><h2 class="font-semibold">Keyboard</h2>
+  <div class="max-w-lg w-full max-h-[90vh] overflow-y-auto rounded-xl border border-slate-600 bg-slate-800 p-5 space-y-3">
+    <div class="flex items-center"><h2 class="font-semibold">Shorthand</h2>
       <button type="button" id="help-close" class="ml-auto text-slate-400 hover:text-white">✕</button></div>
+    <!-- Fylt fra `SHORTHAND_HELP` i ui.js — samme liste som testene leser, så
+         eksemplene her alltid er linjer parseren faktisk godtar. -->
+    <table class="w-full text-[13px]">
+      <tbody id="help-shorthand" class="[&amp;_td]:py-1 [&amp;_td:first-child]:pr-4"></tbody>
+    </table>
+    <h2 class="font-semibold pt-2">Keyboard</h2>
     <table class="w-full text-[13px]">
       <tbody id="help-rows" class="[&amp;_td]:py-1 [&amp;_td:first-child]:pr-4"></tbody>
     </table>

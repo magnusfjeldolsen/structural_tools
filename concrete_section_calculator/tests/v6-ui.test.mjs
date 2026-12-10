@@ -22,9 +22,10 @@ import {
   shearDetailingRows, shearRowLines, shearRowsMode,
 } from '../js/results.js';
 import {
-  EXAMPLE_FILES, exampleUrl, layerRowHtml, parseShorthand, shearPanel, shearRowsHtml,
+  EXAMPLE_FILES, SHORTHAND_HELP, applyShorthand, exampleUrl, layerRowHtml, parseShorthand, planShorthand, shearPanel, shearRowsHtml,
   shorthandOf, shorthandPreview, validationWhere,
 } from '../js/ui.js';
+import { corpusLines, parseShorthandMaster } from './shorthand-master.mjs';
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const json = (p) => JSON.parse(readFileSync(here(p), 'utf8'));
@@ -57,7 +58,189 @@ test('korthånd: alt som ble godtatt før, tolkes likt (ingen nye nøkler)', () 
   for (const [line, want] of Object.entries(cases)) {
     assert.deepEqual(parseShorthand(line, BEAM), want, line);
   }
-  assert.equal(parseShorthand('hei', BEAM), null);
+  // Uleselig er en FEIL med forklaring, ikke `null` (tom linje er fortsatt `null`).
+  assert.match(parseShorthand('hei', BEAM).error, /No bar size/);
+  assert.equal(parseShorthand('   ', BEAM), null);
+});
+
+/**
+ * DIFFERENSIALKORPUS mot origin/master (`shorthand-master.mjs` er den gamle parseren
+ * ordrett). Hver linje den gamle ga et lag av, gir det samme laget nå — unntatt
+ * klassene under, som er endret med vilje og hver har sin egen sjekk.
+ */
+const REJECTED_ON_PURPOSE = new Map([
+  ['3Ø20 b 50 60', /Two d_c values/], // før: første tall, det andre forsvant
+  ['3Ø20 t b', /Both top and bottom/], // før: top, b forsvant
+  ['3Ø20 b t', /Both top and bottom/],
+  ['Ø16 o100', /needs a bar count and a c\/c/], // før: d_c 100
+  ['3Ø16 o100 b', /needs a bar count and a c\/c/],
+  ['Ø16 c200 o100', /needs a bar count and a c\/c/],
+  ['3Ø20 foo', /Don’t understand “foo”/], // før: ukjent tekst ignorert
+  ['3Ø20 b -50', /Don’t understand “-50”/], // før: d_c 50
+  ['3Ø20 2Ø16 b', /Two bar sizes in one group/], // før: d_c 2 (!)
+  ['0Ø20 b', /Bar count 0/],
+  ['+L1 3Ø12 b', /L1 does not exist/],
+]);
+
+test('korthånd: differensialkorpus mot origin/master — likt, unntatt klassene som er endret med vilje', () => {
+  const keys = ['mode', 'dia', 'count', 'spacing', 'edge', 'dcGiven'];
+  const tally = {};
+  const count = (k) => { tally[k] = (tally[k] || 0) + 1; };
+  for (const line of corpusLines()) {
+    for (const [kind, st] of [['beam', { sectionType: 'beam', layers: [] }], ['slab', { sectionType: 'slab', layers: [] }]]) {
+      const m = parseShorthandMaster(line, st);
+      const n = parseShorthand(line, st);
+      const where = `«${line}» (${kind})`;
+      if (!m) {
+        assert.ok(n === null || n.error, `${where}: den gamle avviste, den nye skal også`);
+        count('rejected by both');
+        continue;
+      }
+      const slabOffset = kind === 'slab' && /(?<![a-zø×*])o\s*-?\d/.test(line);
+      if (REJECTED_ON_PURPOSE.has(line) || slabOffset) {
+        assert.ok(n && n.error, `${where}: skal avvises`);
+        if (REJECTED_ON_PURPOSE.has(line) && !slabOffset) {
+          assert.match(n.error, REJECTED_ON_PURPOSE.get(line), where);
+        }
+        count('now rejected with a message');
+        continue;
+      }
+      assert.ok(n && !n.error, `${where}: ${n && n.error}`);
+      if (line.includes('+')) { count('+ = same row / several groups'); continue; }
+      if (/(?<![a-zø])s\s*\d/i.test(line)) {
+        assert.equal(n.spacing, Number(line.match(/s\s*(\d+)/i)[1]), where);
+        count('s200 = c/c (was d_c)');
+        continue;
+      }
+      if (/dc/i.test(line)) {
+        assert.equal(n.dc, 50, where);
+        assert.equal(n.dcGiven, true, where);
+        count('dc50 = d_c (was c/c 50)');
+        continue;
+      }
+      if (kind === 'beam' && m.mode === 'spacing' && /\d\s*[ø×x*]/i.test(line)) {
+        assert.equal(n.mode, 'bars', where);
+        assert.equal(n.spacing, m.spacing, where);
+        assert.ok(n.count >= 1, where);
+        count('beam nØd c/s = bar group at c/c (v6; was per metre, count dropped)');
+        continue;
+      }
+      if (/\d\s*t(?![a-z])|(?<![a-z])t\d/i.test(line) && m.edge === 'bottom') {
+        assert.equal(n.edge, 'top', where);
+        count('t glued to a number = top (was silently bottom)');
+        continue;
+      }
+      for (const k of keys) assert.equal(n[k], m[k], `${where}: ${k}`);
+      if (m.dcGiven) assert.equal(n.dc, m.dc, `${where}: dc`);
+      count('identical');
+    }
+  }
+  // Rapporten i sluttmeldingen leser disse tallene; klassene skal finnes.
+  assert.ok(tally.identical > 9000, JSON.stringify(tally));
+  for (const k of ['now rejected with a message', 's200 = c/c (was d_c)', 'dc50 = d_c (was c/c 50)',
+    'beam nØd c/s = bar group at c/c (v6; was per metre, count dropped)', 't glued to a number = top (was silently bottom)']) {
+    assert.ok(tally[k] > 0, `${k}: ${JSON.stringify(tally)}`);
+  }
+});
+
+test('korthånd: to grupper på én linje havner i SAMME rad; kant og d_c gjelder raden', () => {
+  const s = createStore();
+  s.patch('geometry', { b: 1000, h: 350 });
+  s.removeLayer?.('L1');
+  for (const l of s.getState().layers) s.removeLayer(l.id);
+  const st = s.getState();
+  const p = parseShorthand('5Ø16 c200 + 4Ø12 c200 b', st);
+  assert.equal(p.groups.length, 2);
+  assert.deepEqual(p.groups[1], { mode: 'bars', dia: 12, count: 4, spacing: 200 });
+  assert.equal(p.dcGiven, false, '«+ 4» er ikke en d_c');
+  const ids = applyShorthand(s, planShorthand(p, st).parsed);
+  const layers = s.getState().layers;
+  assert.equal(ids.length, 2);
+  assert.equal(layers.find((l) => l.id === ids[1]).row_with, ids[0]);
+  assert.ok(layers.every((l) => l.edge === 'bottom'));
+  assert.match(shorthandPreview(p, st), /one new row · at c\/c 16-12-16-12-16-12-16-12-16/);
+  // `s200` er det samme som `c200`.
+  assert.deepEqual(parseShorthand('5Ø16 s200 b', st), parseShorthand('5Ø16 c200 b', st));
+});
+
+test('korthånd: forhåndsvisningen er det som legges inn (samme vei), også stablet d_c', () => {
+  const s = createStore();
+  s.patch('geometry', { b: 400, h: 600 });
+  s.updateLayer('L1', { dia: 16, count: 3 }); // bunnrad på d_c 53 (35 + 10 + 8)
+  const st = s.getState();
+  const line = '4Ø16 b';
+  const html = shorthandPreview(parseShorthand(line, st), st);
+  const plan = planShorthand(parseShorthand(line, st), st);
+  const shown = Number(html.match(/d<sub>c<\/sub> ([\d.]+)/)[1]);
+  const [id] = applyShorthand(s, plan.parsed);
+  const added = s.getState().layers.find((l) => l.id === id);
+  assert.equal(shown, Number(added.dc.toFixed(1)), html);
+  assert.ok(added.dc > 80, 'stablet innenfor raden som finnes, ikke oppå den');
+});
+
+test('korthånd: ukjent tekst, o uten c/c og d_c utenfor bøylen stopper linja med grunnen', () => {
+  const s = createStore();
+  const st = s.getState();
+  const dcMin = Number(st.cover) + 12 + 10; // standardbøyle Ø12, Ø20
+  const low = planShorthand(parseShorthand('3Ø20 b 30', st), st);
+  assert.equal(low.errors.length, 1);
+  assert.match(low.errors[0], new RegExp(`outside the stirrup — needs ≥ cover ${st.cover} \\+ stirrup Ø12 \\+ Ø20/2 = ${dcMin}\\.0 mm`));
+  assert.equal(planShorthand(parseShorthand(`3Ø20 b ${dcMin}`, st), st).errors.length, 0);
+  assert.match(shorthandPreview(parseShorthand('Ø16 o100', st), st), /text-rose-400.*needs a bar count and a c\/c/);
+  assert.match(shorthandPreview(parseShorthand('3Ø20 b x', st), st), /Don’t understand “x”/);
+});
+
+test('korthånd: kollisjon sies med tall; samme c/c uten o forskyves s/2 når det løser den', () => {
+  const s = createStore();
+  s.patch('geometry', { b: 1000, h: 350 });
+  for (const l of s.getState().layers) s.removeLayer(l.id);
+  s.addLayer({ mode: 'bars', dia: 16, count: 4, spacing: 200, edge: 'bottom' });
+  const st = s.getState();
+  const id = st.layers[0].id;
+  // 4Ø12 c200 sentrert ligger OPPÅ 4Ø16 c200 sentrert — automatisk forskyvning løser det.
+  const p = parseShorthand(`+${id} 4Ø12 c200 b`, st);
+  const plan = planShorthand(p, st);
+  assert.deepEqual(plan.errors, []);
+  assert.equal(plan.parsed.y_offset, 100);
+  assert.match(shorthandPreview(p, st), /offset 100 mm \(auto\), interleaved/);
+  // Med en eksplisitt o0-lignende kollisjon som IKKE kan forskyves bort (annen c/c):
+  const bad = planShorthand(parseShorthand(`+${id} 4Ø12 c210 b`, st), st);
+  assert.match(bad.errors.join(' '), new RegExp(`collides with ${id}: Ø12 \\(L\\d+\\) and Ø16 \\(${id}\\) overlap by 9\\.0 mm, `
+    + 'EC2 8\\.2\\(2\\) needs 21\\.0 mm \\(4 neighbouring pairs too close\\) — add an offset, e\\.g\\. o105'));
+  assert.doesNotMatch(shorthandPreview(parseShorthand(`+${id} 4Ø12 c210 b`, st), st), /interleaved|at c\/c/);
+});
+
+test('korthånd: hvert eksempel i ?-hjelpen godtas, og hjelpen har eksemplene oppdraget ber om', () => {
+  const s = createStore();
+  s.patch('geometry', { b: 1000, h: 350 });
+  const st = s.getState();
+  for (const { line } of SHORTHAND_HELP) {
+    const p = parseShorthand(line, line.startsWith('Ø12 c150') ? { ...st, sectionType: 'slab' } : st);
+    assert.ok(p && !p.error, `${line}: ${p && p.error}`);
+  }
+  const lines = SHORTHAND_HELP.map((r) => r.line).join('\n');
+  for (const want of ['4Ø16 b', '+ 3Ø12 b', '5Ø16 c200 + 4Ø12 c200 b', '+L1 2Ø20 b', 'o100']) assert.ok(lines.includes(want), want);
+  const help = SHORTHAND_HELP.map((r) => r.help).join(' ');
+  assert.match(help, /t = top, b = bottom/);
+  assert.match(help, /d_c/);
+  const html = readFileSync(here('../index.html'), 'utf8');
+  assert.match(html, /<h2 class="font-semibold">Shorthand<\/h2>/);
+  assert.match(html, /id="help-shorthand"/);
+});
+
+test('korthånd: +L9 som ikke finnes, annen kant, id-er som ikke er L<n>, og blanding av antall og per meter', () => {
+  const st = { ...BEAM, layers: [...BEAM.layers, { id: 'UK1', mode: 'bars', dia: 20, count: 2, edge: 'bottom', dc: 55 }] };
+  assert.match(parseShorthand('+L9 2Ø20 b', st).error, /^L9 does not exist/);
+  assert.match(parseShorthand('+L1 2Ø20 t', st).error, /L1 is on the bottom edge — write b/);
+  assert.equal(parseShorthand('+L1 2Ø20', st).edge, 'bottom', 'kanten følger laget når den ikke er skrevet');
+  assert.equal(parseShorthand('+UK1 2Ø16 b', st).row_with, 'UK1');
+  assert.equal(parseShorthand('+uk1 2Ø16', st).row_with, 'UK1');
+  const joined = { id: 'X', mode: 'bars', dia: 16, count: 2, edge: 'bottom', dc: 53, row_with: 'UK1' };
+  assert.equal(shorthandOf(joined), '+UK1 2Ø16 b 53');
+  assert.equal(parseShorthand(shorthandOf(joined), st).row_with, 'UK1');
+  const slab = { sectionType: 'slab', layers: [{ id: 'L1', mode: 'spacing', dia: 12, spacing: 150, edge: 'bottom', dc: 40 }] };
+  assert.match(parseShorthand('+L1 4Ø12 c200', { ...slab, sectionType: 'beam' }).error, /cannot mix a bar count .* with bars per metre/);
+  assert.doesNotMatch(parseShorthand('+L1 4Ø12 c200', { ...slab, sectionType: 'beam' }).error, /c\/c cannot be mixed/);
 });
 
 test('korthånd: «+» legger gruppa i samme rad som siste lag på kanten', () => {
