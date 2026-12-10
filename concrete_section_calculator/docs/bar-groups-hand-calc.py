@@ -12,6 +12,22 @@ motoren mot (krav: innen 0,5 %). Skriptet regner jernkoordinatene SELV fra plass
 koordinatene inn som tall -- testen kontrollerer at de to er like, saa en feil i den
 ene ikke stille blir fasit for den andre.
 
+HVA SOM ER UAVHENGIG, OG HVA SOM ER EN AVSKRIFT
+- UAVHENGIG (egen modell, egen kode, ingen felles linjer med motoren):
+  * boeyning: M_Rd fra likevekt med parabel-rektangel og bilineaert staal, integrert
+    her (A3) -- motoren bruker structuralcodes' fiberintegrasjon;
+  * plassering: jernenes (y, z) og dc fra spec-reglene (cover + boeyle + O/2, c/c,
+    fletting), regnet her og ikke lest fra rebar.js;
+  * V_Rd,c, V_Rd,max, V_Rd,s per rad fra EC2-formlene skrevet ut (A4/A5) -- motoren
+    kaller structuralcodes.
+- AVSKRIFT AV REGELSETTET (samme regel skrevet en gang til, ikke en uavhengig
+  kontroll av om regelen er riktig): hvilke rader som TELLES (s_l,max, A5), s_t-regelen
+  (A7), rho_w,min kraftekvivalent (A6), asw_s_equiv og beta3-kontrollen (A8). Her
+  beviser sammenlikningen bare at motoren gjoer det regelsettet sier; at regelsettet er
+  riktig lesning av EC2 er en faglig vurdering (se README, «Several stirrup rows»).
+- Beinposisjonene (leg_y) er skrevet inn som tall etter plasseringsreglene i spec §1.2
+  (symmetrisk tildeling, snapping til naermeste ledige jern i laveste rad).
+
 =====================================================================================
 ANTAGELSER
 =====================================================================================
@@ -36,7 +52,13 @@ A5  V_Rd,s = Sum_i (A_sw,i/s_i) z f_ywd,i cot(theta), bare rader med s_i <= s_l,
     kontrollen feiler (som for en rad i dag).
 A6  rho_w,min kraftekvivalent: Sum (A_sw,i/s_i) f_ywk,i >= 0,08 sqrt(f_ck) b_w.
 A7  s_t,max = min(0,75 d, 600) mot stoerste gap mellom nabobein i den TETTESTE serien:
-    rader med minst c/c. Rader med stoerre c/c staar ikke i hver serie.
+    tellende rader med minst c/c (lik c/c slaas sammen). Rader med stoerre c/c staar
+    ikke i hver serie. Spennet maales ALLTID mellom stegets sider = den ytre radens
+    ytterste bein, ogsaa naar den ytre raden ikke selv er i den tetteste serien.
+A8  EC2 9.2.2(4): lukkede rader (outer/inner) skal baere minst beta3 = 0,5 (anbefalt
+    verdi) av den noedvendige skjaerarmeringen: Sum_lukket V_Rd,s,i >= 0,5 V_Ed naar
+    V_Ed > V_Rd,c og det finnes tellende bindere (ellers oppfylt).
+    asw_s_equiv = Sum (A_sw,i/s_i) f_ywk,i / f_ywk,min -- sammenliknbar med asw_s_min.
 
 Enheter: N, mm, MPa. Fortegn: M_Rd som stoerrelse (motoren gir feltmoment negativt).
 """
@@ -114,8 +136,9 @@ def example_geometry():
     #     A_sw/s = 0,785 < 0,08 sqrt(30)/500 * 1000 = 0,876 (9.2.2(5)); O12 gir 1,131.
     #     Boeyle-O 12 flytter alle jern 2 mm inn (dc 55 for O16, 53 for O12 i OK).
     #     NB: to bein i +-459 gir s_t = 918 > s_t,max = 221 (9.2.2(8)). Skriptet sier
-    #     det (s_t ... False), men verken validate() eller motoren kontrollerer s_t for
-    #     EN rad med to bein (oppfoerselen fra foer v6, som eksemplet er referanse for).
+    #     det (s_t ... False). validate() ADVARER om det (siden gjennomgangsrunden, ogsaa
+    #     med to bein); motoren kontrollerer ikke s_t for EN rad i gammel form (uten
+    #     leg_y), slik eksemplet er referanse for.
     st4 = 12.0
     z16_4 = -h / 2 + COVER + st4 + 16 / 2
     z12t_4 = h / 2 - (COVER + st4 + 12 / 2)
@@ -168,10 +191,11 @@ def _ex23(b, h, st, rows, link_legs, m_ed, v_ed):
     rows = [dict(r) for r in rows]
     rows[0]['leg_y'] = [-outer, outer]
     if link_legs is not None:
-        # 3 bein jevnt: -160, 0, 160; det midterste snappes til O25 i y = 0.
+        # Binderen (ett bein) tar midtplassen, y = 0, og omfar O25 der.
         rows[1]['leg_y'] = list(link_legs)
     else:
-        # 4 bein jevnt mellom +-159: -53, 53 snappes til O16 i +-70,25.
+        # Én indre boeyle: speilparet +-53 (symmetrisk tildeling), snappet til O16 i
+        # +-70,25.
         rows[1]['leg_y'] = [ys[1], ys[3]]
     # Lastene: 60-90 % utnyttelse (M_Rd ca. 505 kNm; V_Rd ca. 253 kN i eks. 2, 379 kN i
     # eks. 3). Informasjon, ikke input til kapasitetene.
@@ -284,9 +308,17 @@ def shear(geo):
     asw_s_fywk = sum(r['asw_s'] * r['fywk'] for r in counted)
     asw_s_fywk_min = 0.08 * math.sqrt(FCK) * bw
 
+    # A7: tetteste serie + stegets sider (den ytre radens ytterste bein).
     s_min = min(r['s'] for r in counted)
-    legs = sorted({y for r in counted if r['s'] == s_min for y in r['leg_y']})
+    outer = next(r for r in rows if r['kind'] == 'outer')
+    legs = sorted({min(outer['leg_y']), max(outer['leg_y'])}
+                  | {y for r in counted if r['s'] == s_min for y in r['leg_y']})
     st_actual = max(b2 - b1 for b1, b2 in zip(legs, legs[1:]))
+    # A8
+    v_rd_s_closed = sum(r['V_Rd_s'] for r in rows if r['kind'] in ('outer', 'inner'))
+    has_link = any(r['counted'] and r['kind'] == 'link' for r in rows)
+    v_ed = geo['V_Ed']
+    link_share_ok = (not has_link) or v_ed <= v_rdc or v_rd_s_closed >= 0.5 * v_ed
 
     return {
         'Asl': a_sl, 'd': d, 'z': z,
@@ -297,8 +329,12 @@ def shear(geo):
         'asw_s': asw_s,
         'asw_s_min': 0.08 * math.sqrt(FCK) / fywk_min * bw,
         'asw_s_fywk': asw_s_fywk, 'asw_s_fywk_min': asw_s_fywk_min,
+        'asw_s_equiv': asw_s_fywk / fywk_min,
+        'V_Rd_s_closed': v_rd_s_closed, 'link_share_ok': link_share_ok,
         'sl_max': sl_max, 'st_max': st_max, 'st_actual': st_actual,
-        'sl_ok_all': all(r['sl_ok'] for r in rows),
+        # Kontrollen gjelder de TELLENDE radene (en rad holdt utenfor V_Rd,s feiler
+        # ikke detaljeringen til de som baerer); ingen tellende rad oppfyller -> False.
+        'sl_ok_all': all(r['sl_ok'] for r in rows if r['counted']),
         'st_ok': st_actual <= st_max,
         'asw_min_ok': asw_s_fywk >= asw_s_fywk_min,
     }
@@ -334,6 +370,10 @@ def main():
         print(f'  s_l,max  = {r["sl_max"]:10.2f} mm  alle rader ok: {r["sl_ok_all"]}')
         print(f'  s_t      = {r["st_actual"]:10.2f} mm  s_t,max = {r["st_max"]:.2f}: '
               f'{r["st_ok"]}')
+        print(f'  A_sw/s ekv. (laveste f_ywk) = {r["asw_s_equiv"]:.4f}  >=  asw_s_min = '
+              f'{r["asw_s_min"]:.4f}')
+        print(f'  9.2.2(4): lukket V_Rd,s = {r["V_Rd_s_closed"] / 1e3:.2f} kN  '
+              f'(0,5 V_Ed = {0.5 * geo["V_Ed"] / 1e3:.2f} kN): {r["link_share_ok"]}')
 
 
 if __name__ == '__main__':

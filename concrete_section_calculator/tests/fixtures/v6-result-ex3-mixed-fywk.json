@@ -11,7 +11,7 @@
     "theta": 0,
     "direction": "sagging",
     "subtract_bar_area": false,
-    "wall_time_ms": 26.3
+    "wall_time_ms": 21.9
   },
   "materials": {
     "fck": 30,
@@ -64,6 +64,7 @@
     "asw_min_ok": true,
     "stirrup_spacing_ok": true,
     "stirrup_transverse_spacing_ok": true,
+    "stirrup_link_share_ok": true,
     "all_ok": true
   },
   "warnings": [],
@@ -363,7 +364,9 @@
           ],
           "st_actual": 318,
           "asw_s_fywk": 914.8317807253477,
-          "asw_s_fywk_min": 175.27121840165316
+          "asw_s_fywk_min": 175.27121840165316,
+          "asw_s_equiv": 2.2870794518133692,
+          "V_Rd_s_closed": 378954.78437442076
         },
         "M_Rd": -502707920.49136806,
         "utilisation": 0.7559061325880282,

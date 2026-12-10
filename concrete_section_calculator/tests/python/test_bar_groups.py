@@ -203,6 +203,8 @@ def test_engine_matches_hand_calc(name):
     assert near(sh['st_actual'], hand['st_actual'])
     assert near(sh['asw_s_fywk'], hand['asw_s_fywk'])
     assert near(sh['asw_s_fywk_min'], hand['asw_s_fywk_min'])
+    assert near(sh['asw_s_equiv'], hand['asw_s_equiv'])
+    assert near(sh['V_Rd_s_closed'], hand['V_Rd_s_closed'])
     rows = {r['id']: r for r in sh['rows']}
     assert set(rows) == set(hand['rows'])
     for rid, hr in hand['rows'].items():
@@ -215,6 +217,7 @@ def test_engine_matches_hand_calc(name):
     assert checks['stirrup_spacing_ok'] is hand['sl_ok_all']
     assert checks['stirrup_transverse_spacing_ok'] is hand['st_ok']
     assert checks['asw_min_ok'] is hand['asw_min_ok']
+    assert checks['stirrup_link_share_ok'] is hand['link_share_ok']
 
 
 def test_two_groups_in_one_row_keep_their_own_depth():
@@ -295,8 +298,10 @@ def test_three_equal_rows_equal_one_row_with_three_times_the_legs():
 # ------------------------------------------------------------------ #
 
 def test_a_row_above_sl_max_is_not_counted_when_another_row_carries():
-    """Binderen i eksempel 2 på c450 > s_l,max = 398,5: telles ikke, egen advarsel,
-    og `stirrup_spacing_ok` er `False`."""
+    """Binderen i eksempel 2 på c450 > s_l,max = 398,5: telles ikke og får egen advarsel.
+    `stirrup_spacing_ok` er likevel `True` (gjennomgangsrunden): kontrollen gjelder de
+    TELLENDE radene, og den ytre c150 oppfyller kravet. En rad som er holdt utenfor er
+    ikke skjærarmering i beregningen og kan ikke feile detaljeringen til de som bærer."""
     p = payload_ex2()
     p['section']['shear']['stirrups'][1]['spacing'] = 450.0
     result = engine.run(p)
@@ -306,7 +311,8 @@ def test_a_row_above_sl_max_is_not_counted_when_another_row_carries():
     assert rows['S2']['sl_ok'] is False and rows['S2']['V_Rd_s'] == 0.0
     assert near(sh['V_Rd_s'], HAND_RESULTS['ex2']['rows']['S1']['V_Rd_s'])
     assert near(sh['asw_s'], HAND_RESULTS['ex2']['rows']['S1']['asw_s'])
-    assert result['checks']['stirrup_spacing_ok'] is False
+    assert result['checks']['stirrup_spacing_ok'] is True
+    assert result['checks']['all_ok'] is True
     hits = [w for w in result['warnings'] if w['code'] == 'stirrup_row_ignored_spacing']
     assert len(hits) == 1 and 'S2' in hits[0]['detail']
 
@@ -383,8 +389,11 @@ def test_st_check_fails_with_a_named_warning():
 
 
 def test_st_is_unanswered_when_a_counted_row_has_no_leg_positions():
+    """Binderen flyttes til c150, så den er i den tetteste serien — og mangler bein.
+    (På c300 er den ikke i serien, og da trengs ikke beina dens: s_t = 320 måles.)"""
     p = payload_ex2()
     p['loads']['combinations'][0]['V_Ed'] = 200e3   # under V_Rd: bare s_t er ubesvart
+    p['section']['shear']['stirrups'][1]['spacing'] = 150.0
     del p['section']['shear']['stirrups'][1]['leg_y']
     result = engine.run(p)
     assert _shear(result)['st_actual'] is None
@@ -451,11 +460,55 @@ def _slab_strip(lid, dia, s, z, row=None):
 
 @pytest.mark.parametrize('s2,expected', [(200.0, 100.0), (300.0, 200.0)])
 def test_sls_spacing_of_a_shared_slab_row(s2, expected):
-    """Plate: to striper med lik c/c forskyves s/2 (spec §4) ⇒ s/2. Ulik c/c: den
-    minste enkeltavstanden, en øvre grense for største gap (konservativt)."""
+    """Plate: to striper med lik c/c forskyves s/2 (spec §4) ⇒ s/2 (antatt perfekt
+    forskjøvet, grunnlag `staggered_equal`). Ulik c/c: den minste enkeltavstanden, som
+    er EKSAKT største gap for to rutenett (skuffeprinsippet, `min_unequal`)."""
     p = json.loads((FIXTURES / 'payload-slab-1000x200-combos.json').read_text(encoding='utf-8'))
     p['section']['rebar'] = [_slab_strip('L1', 12.0, 200.0, -69.0, row='L1'),
                              _slab_strip('L2', 10.0, s2, -70.0, row='L1')]
     result = engine.run(p)
     crack = next(r['crack'] for r in result['sls']['rows'] if r.get('crack'))
     assert math.isclose(crack['bar_spacing'], expected, rel_tol=1e-12)
+    assert crack['bar_spacing_basis'] == ('staggered_equal' if s2 == 200.0 else 'min_unequal')
+    assert 'bar_spacing_lower' not in crack
+
+
+def _slab_qp(rebar, m_ed=-30e6):
+    p = json.loads((FIXTURES / 'payload-slab-1000x200-combos.json').read_text(encoding='utf-8'))
+    p['section']['rebar'] = rebar
+    p['section'].pop('shear', None)
+    p['loads']['combinations'] = [{'id': 'C1', 'name': 'QP', 'type': 'quasi_permanent',
+                                   'N_Ed': 0.0, 'M_Ed': m_ed, 'theta': 0.0, 'V_Ed': 0.0}]
+    p['sls'].update({'w_max': 0.3, 'w_max_source': 'class', 'w_max_reason': None,
+                     'exposure_class': 'XC3'})
+    result = engine.run(p)
+    return next(r['crack'] for r in result['sls']['rows'] if r.get('crack'))
+
+
+def test_sls_three_strips_take_the_larger_sr_max_when_the_bounds_straddle():
+    """Tre striper Ø10 c250/c300/c400 i én rad: største gap ligger mellom perfekt
+    forskjøvet 1/(1/250 + 1/300 + 1/400) = 101,7 og minste c/c 250 — og terskelen
+    5(c + Ø/2) = 150 ligger mellom. Da tas den STØRSTE s_r,max av de to grenene."""
+    crack = _slab_qp([_slab_strip('L1', 10.0, 250.0, -70.0, row='L1'),
+                      _slab_strip('L2', 10.0, 300.0, -70.0, row='L1'),
+                      _slab_strip('L3', 10.0, 400.0, -70.0, row='L1')])
+    assert crack['bar_spacing_basis'] == 'bounds'
+    assert math.isclose(crack['bar_spacing'], 250.0, rel_tol=1e-12)
+    assert math.isclose(crack['bar_spacing_lower'], 1 / (1 / 250 + 1 / 300 + 1 / 400),
+                        rel_tol=1e-12)
+    assert crack['bar_spacing_lower'] <= crack['spacing_threshold'] < crack['bar_spacing']
+    assert crack['sr_max_branch_from_bounds'] is True
+    assert crack['sr_max'] == max(crack['sr_max_close'], crack['sr_max_far'])
+
+
+def test_sls_three_strips_with_both_bounds_on_one_side_use_that_branch():
+    """Ø8 c100/c120/c140: øvre grense 100 < terskelen 5(25 + 4) = 145 ⇒ begge grenser
+    under terskelen, nær-grenen, uten å ta den største."""
+    crack = _slab_qp([_slab_strip('L1', 8.0, 100.0, -71.0, row='L1'),
+                      _slab_strip('L2', 8.0, 120.0, -71.0, row='L1'),
+                      _slab_strip('L3', 8.0, 140.0, -71.0, row='L1')])
+    assert crack['bar_spacing_basis'] == 'bounds'
+    assert crack['bar_spacing'] <= crack['spacing_threshold']
+    assert crack['sr_max_branch_from_bounds'] is False
+    assert crack['sr_max_branch'] == 'close'
+    assert crack['sr_max'] == crack['sr_max_close']
