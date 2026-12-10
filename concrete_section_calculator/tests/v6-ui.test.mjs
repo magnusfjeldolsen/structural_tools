@@ -209,6 +209,15 @@ test('korthånd: kollisjon sies med tall; samme c/c uten o forskyves s/2 når de
   assert.match(bad.errors.join(' '), new RegExp(`collides with ${id}: Ø12 \\(L\\d+\\) and Ø16 \\(${id}\\) overlap by 9\\.0 mm, `
     + 'EC2 8\\.2\\(2\\) needs 21\\.0 mm \\(4 neighbouring pairs too close\\) — add an offset, e\\.g\\. o105'));
   assert.doesNotMatch(shorthandPreview(parseShorthand(`+${id} 4Ø12 c210 b`, st), st), /interleaved|at c\/c/);
+  // 5 + 5 på c/c 200 i en 1000-bjelke: forskyvningen ville lagt jern utenfor bøylen —
+  // da foreslås IKKE «o100».
+  const s5 = createStore();
+  s5.patch('geometry', { b: 1000, h: 350 });
+  for (const l of s5.getState().layers) s5.removeLayer(l.id);
+  const f5 = s5.addLayer({ mode: 'bars', dia: 16, count: 5, spacing: 200, edge: 'bottom' });
+  const p5 = planShorthand(parseShorthand(`+${f5.id} 5Ø12 c200 b`, s5.getState()), s5.getState());
+  assert.match(p5.errors.join(' '), /an offset of 100 would put bars outside the stirrup — use fewer bars or a separate row/);
+  assert.doesNotMatch(p5.errors.join(' '), /e\.g\. o100/);
 });
 
 test('korthånd: hvert eksempel i ?-hjelpen godtas, og hjelpen har eksemplene oppdraget ber om', () => {
@@ -467,6 +476,11 @@ test('valideringsmeldingene: tall i teksten, og lenke/markering til laget eller 
     assert.match(validationDetail(sl, st), /^s = 400 mm > s_l,max = 0\.75·d = [\d.]+ mm \(EC2 9\.2\.2\(6\)\)$/);
     assert.equal(issueTarget(sl, st).kind, 'stirrup');
   }
+  // `$` gir ETT element og kan ikke itereres — det var en feil som kastet i hver
+  // `render()` (funnet i nettleseren, ikke av noen test). `$$` gir lista.
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  assert.doesNotMatch(src, /\bof \$\(/);
+  assert.match(src.slice(src.indexOf('function markIssueRows')), /for \(const el of \$\$\('\[data-issue\]'\)\)/);
   // En kode uten tall i oppskriften gir ingen detalj (den generelle teksten står alene).
   assert.equal(validationDetail({ code: 'invalid_height', message: 'h må være > 0' }, st), '');
 });
