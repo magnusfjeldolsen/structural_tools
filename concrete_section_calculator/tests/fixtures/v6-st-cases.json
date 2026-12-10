@@ -1,0 +1,566 @@
+{
+ "_doc": "Felles fasit for s_t (EC2 9.2.2(8)) i engine._stirrup_st_actual og section.js:stirrupStActual. Lest av tests/v6-st-rule.test.mjs og tests/python/test_v6_st_rule.py. De fire første er gjennomgangens tilfeller (appens egen payload); resten er grensetilfeller.",
+ "cases": [
+  {
+   "name": "legs",
+   "description": "b=1000, h=600, 7Ø20 UK; ytre Ø10 c200 + indre Ø10 c200 (2 bein) + binder Ø8 c400 (1 bein). Serien c200: ±460 og indre ±296,7; binderen (c400) er ikke i hver serie.",
+   "sl_max": 408.75,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -460,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      -296.66666666666663,
+      296.66666666666674
+     ]
+    },
+    {
+     "id": "S3",
+     "dia": 8,
+     "spacing": 400,
+     "legs": 1,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "link",
+     "leg_y": [
+      0
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": 593.3333333333334,
+    "reason": null,
+    "counted": [
+     "S1",
+     "S2",
+     "S3"
+    ]
+   }
+  },
+  {
+   "name": "R",
+   "description": "Eks. 1 med ytre Ø8 c200 + indre Ø10 c300: den indre (c300 > s_l,max = 223) telles ikke; serien er bare den ytre, ±461.",
+   "sl_max": 223.21551724137933,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 8,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -461,
+      461
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 300,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      -200,
+      200
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": 922.0,
+    "reason": null,
+    "counted": [
+     "S1"
+    ]
+   }
+  },
+  {
+   "name": "P",
+   "description": "Eks. 2 med b = 800: ytre Ø10 c150 + binder Ø8 c300 i y = 0. Binderen står ikke i hver serie.",
+   "sl_max": 398.47462347034826,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 150,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -360,
+      360
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 8,
+     "spacing": 300,
+     "legs": 1,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "link",
+     "leg_y": [
+      0
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": 720.0,
+    "reason": null,
+    "counted": [
+     "S1",
+     "S2"
+    ]
+   }
+  },
+  {
+   "name": "A150",
+   "description": "Eks. 1 med indre S2 c150 i [−300, −100], resten c200: tetteste serie er S2 alene, men spennet måles mellom stegets sider (±460): gap 160/200/560.",
+   "sl_max": 223.21551724137933,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -460,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 150,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      -300,
+      -100
+     ]
+    },
+    {
+     "id": "S3",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      100,
+      300
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": 560.0,
+    "reason": null,
+    "counted": [
+     "S1",
+     "S2",
+     "S3"
+    ]
+   }
+  },
+  {
+   "name": "ex1",
+   "description": "Eks. 1 som det er: alle c200, gap 160/200/200/200/160.",
+   "sl_max": 223.2,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -460,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      -300,
+      -100
+     ]
+    },
+    {
+     "id": "S3",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      100,
+      300
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": 200.0,
+    "reason": null,
+    "counted": [
+     "S1",
+     "S2",
+     "S3"
+    ]
+   }
+  },
+  {
+   "name": "no_outer",
+   "description": "Ingen ytre rad: stegets sider er ukjente.",
+   "sl_max": 223.2,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "link",
+     "leg_y": [
+      -460,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      -300,
+      -100
+     ]
+    },
+    {
+     "id": "S3",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      100,
+      300
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": null,
+    "reason": "no_outer",
+    "counted": [
+     "S1",
+     "S2",
+     "S3"
+    ]
+   }
+  },
+  {
+   "name": "outer_leg_y_mismatch",
+   "description": "Den ytre raden har 3 leg_y men 2 bein: beina brukes ikke.",
+   "sl_max": 223.2,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -460,
+      0,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      -300,
+      -100
+     ]
+    },
+    {
+     "id": "S3",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      100,
+      300
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": null,
+    "reason": "outer_legs",
+    "counted": [
+     "S1",
+     "S2",
+     "S3"
+    ]
+   }
+  },
+  {
+   "name": "series_legs_missing",
+   "description": "En rad i den tetteste serien mangler leg_y.",
+   "sl_max": 223.2,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -460,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner"
+    },
+    {
+     "id": "S3",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      100,
+      300
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": null,
+    "reason": "series_legs",
+    "counted": [
+     "S1",
+     "S2",
+     "S3"
+    ]
+   }
+  },
+  {
+   "name": "sparser_row_without_legs",
+   "description": "S2 c300 > s_l,max telles ikke; at den mangler leg_y spiller ingen rolle.",
+   "sl_max": 223.2,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -460,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 300,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner"
+    },
+    {
+     "id": "S3",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      100,
+      300
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": 560.0,
+    "reason": null,
+    "counted": [
+     "S1",
+     "S3"
+    ]
+   }
+  },
+  {
+   "name": "no_counted",
+   "description": "Ingen rad har positiv f_ywk: ingen telles.",
+   "sl_max": 223.2,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 0,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -460,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 0,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      -300,
+      -100
+     ]
+    },
+    {
+     "id": "S3",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 0,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      100,
+      300
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": null,
+    "reason": "no_counted",
+    "counted": []
+   }
+  },
+  {
+   "name": "outer_not_in_series",
+   "description": "Ytre rad c300 (> s_l,max, telles ikke): sidene ±460 er likevel med i spennet.",
+   "sl_max": 223.2,
+   "rows": [
+    {
+     "id": "S1",
+     "dia": 10,
+     "spacing": 300,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "outer",
+     "leg_y": [
+      -460,
+      460
+     ]
+    },
+    {
+     "id": "S2",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      -300,
+      -100
+     ]
+    },
+    {
+     "id": "S3",
+     "dia": 10,
+     "spacing": 200,
+     "legs": 2,
+     "fywk": 500,
+     "alpha": 90,
+     "kind": "inner",
+     "leg_y": [
+      100,
+      300
+     ]
+    }
+   ],
+   "expected": {
+    "st_actual": 200.0,
+    "reason": null,
+    "counted": [
+     "S2",
+     "S3"
+    ]
+   }
+  }
+ ]
+}

@@ -436,35 +436,55 @@ def _sls_row_spacing(members):
     `5(c + Ø/2)`, ~240 mm for c = 45). Gapet i radens faktiske plassering er det
     jernene i betongen ser.
 
-    Stripe (plate): posisjonene finnes ikke i payloaden. To striper med LIK
-    senteravstand forskyves `s/2` (v6-spec §4) og ligger da eksakt `s/2` fra hverandre.
-    Alt annet (ulik `s`, tre eller flere striper) har en fletting payloaden ikke sier
-    noe om; da brukes den MINSTE enkeltavstanden, som er en øvre grense for største gap
-    (å legge til jern kan bare minske et gap) — konservativt, aldri tettere enn
-    virkeligheten. Blandet punktjern/stripe i én rad: hvert lag for seg, som før.
+    Stripe (plate): posisjonene finnes ikke i payloaden, så `s` gis som et INTERVALL
+    `(nedre, øvre, grunnlag)` for største gap:
+
+    - To striper med LIK c/c: figuren og «Regn som bred bjelke» forskyver den andre
+      `s/2` (v6-spec §4). ANTAKELSE: perfekt forskjøvet (jern midt mellom jern) — da er
+      gapet eksakt `s/2`. Ligger jernene i praksis skjevt, er gapet større (inntil `s`).
+      Grunnlag `staggered_equal`.
+    - To striper med ULIK c/c `s1 < s2`: største gap er EKSAKT `s1`. Rutenettet med
+      størst c/c har færre jern enn det andre har mellomrom, og de to glir i forhold til
+      hverandre langs stripa, så minst ett `s1`-mellomrom står tomt (skuffeprinsippet);
+      ingen mellomrom kan bli større enn `s1`, for de `s1`-jernene er der uansett.
+      Grunnlag `min_unequal`.
+    - Tre eller flere striper: bare GRENSER. Øvre = minste enkelt-c/c (å legge til jern
+      kan bare minske et gap); nedre = perfekt forskjøvet, `1/Σ(1/s_i)` (største gap er
+      aldri mindre enn snittavstanden). Grunnlag `bounds`; grenvalget i `s_r,max`
+      gjøres da konservativt i `_sls_edge_crack`.
+
+    Punktjern og blandet punktjern/stripe gir `nedre = øvre` og grunnlag `None`.
     """
     if all(l['kind'] == 'bars' for l in members):
         ys = sorted(float(bar['y']) for l in members for bar in l['bars'])
         if len(ys) < 2:
             return [None]
-        return [max(y2 - y1 for y1, y2 in zip(ys, ys[1:]))]
+        s = max(y2 - y1 for y1, y2 in zip(ys, ys[1:]))
+        return [(s, s, None)]
     if all(l['kind'] != 'bars' for l in members):
         own = [_sls_layer_spacing(l) for l in members]
         if len(own) == 2 and abs(own[0] - own[1]) <= 1e-9 * max(own):
-            return [own[0] / 2.0]
-        return [min(own)]
-    return [_sls_layer_spacing(l) for l in members]
+            return [(own[0] / 2.0, own[0] / 2.0, 'staggered_equal')]
+        if len(own) == 2:
+            return [(min(own), min(own), 'min_unequal')]
+        return [(1.0 / sum(1.0 / v for v in own), min(own), 'bounds')]
+    return [(v, v, None) if v is not None else None
+            for v in (_sls_layer_spacing(l) for l in members)]
 
 def _sls_zone_spacings(layers):
     """Senteravstandene `s` kan velges blant: én per lag uten `row` (uendret), én per
     delt rad (`_sls_row_spacing`). Rekkefølge og innhold for lag uten `row` er nøyaktig
-    som før, så gamle payloader gir samme `s` tegn for tegn."""
+    som før, så gamle payloader gir samme `s` tegn for tegn.
+
+    Hvert element er `(nedre, øvre, grunnlag)` — se `_sls_row_spacing`. Lag uten `row`
+    har `nedre = øvre` og grunnlag `None`."""
     rows = {}
     raw = []
     for layer in layers:
         row = layer.get('row')
         if row is None:
-            raw.append(_sls_layer_spacing(layer))
+            v = _sls_layer_spacing(layer)
+            raw.append((v, v, None) if v is not None else None)
         elif row not in rows:
             rows[row] = [layer]
             raw.append(('row', row))
@@ -472,7 +492,7 @@ def _sls_zone_spacings(layers):
             rows[row].append(layer)
     out = []
     for item in raw:
-        if isinstance(item, tuple):
+        if isinstance(item, tuple) and item and item[0] == 'row':
             out.extend(_sls_row_spacing(rows[item[1]]))
         else:
             out.append(item)
@@ -606,7 +626,11 @@ def _sls_crack_edge(rebar, state, b, h, x, face_z, own_tension, tension_ids,
     spacings = _sls_zone_spacings(zone_tension_layers)
     if not spacings:
         return None, 'no_bar_spacing'
-    s = max(spacings)
+    # `s` er den største av kandidatene; med intervaller er grensene for den største
+    # `max(nedre)` og `max(øvre)`. Uten delte striperader er de like (gamle svar uendret).
+    s = max(hi for _lo, hi, _basis in spacings)
+    s_lower = max(lo for lo, _hi, _basis in spacings)
+    basis = next((b for lo, hi, b in spacings if b is not None and hi == s), None)
 
     # `eps_1`/`eps_2` er snittets ytterfibertoeyninger, ikke kantens -- se docstringen.
     eps_1 = state['eps_1']
@@ -621,6 +645,13 @@ def _sls_crack_edge(rebar, state, b, h, x, face_z, own_tension, tension_ids,
     branch = 'close' if s <= threshold else 'far'
     sr_max_close = float(ec2_2004.sr_max_close(c, phi_eq, rho_p_eff, k1, k2, k3, k4))
     sr_max_far = float(ec2_2004.sr_max_far(h, x))
+    straddles = s_lower <= threshold < s
+    if straddles:
+        # Tre eller flere striper i én rad: `s` er bare kjent mellom to grenser, og de
+        # ligger på hver sin side av terskelen 5(c + Ø/2). Hvilken gren som gjelder,
+        # avhenger av en fletting payloaden ikke beskriver — den STØRSTE `s_r,max`
+        # (største rissvidde) er den sikre.
+        branch = 'close' if sr_max_close >= sr_max_far else 'far'
     sr_max = sr_max_close if branch == 'close' else sr_max_far
     w_k = float(ec2_2004.wk(sr_max, eps_sm_eps_cm))
 
@@ -653,6 +684,13 @@ def _sls_crack_edge(rebar, state, b, h, x, face_z, own_tension, tension_ids,
         'sr_max': _num(sr_max), 'sr_max_branch': branch,
         'w_k': _num(w_k),
     }
+    if basis is not None:
+        # BARE for en delt striperad (plate, v6): grunnlaget for `bar_spacing` og, ved
+        # grenser, den nedre. Gamle svar får ingen nye nøkler.
+        edge['bar_spacing_basis'] = basis
+        if basis == 'bounds':
+            edge['bar_spacing_lower'] = _num(s_lower)
+            edge['sr_max_branch_from_bounds'] = bool(straddles)
     return edge, None
 
 def _sls_crack(rebar, state, b, h, m_ed, alpha_e_val, f_ct_eff, Es):
