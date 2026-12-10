@@ -26,13 +26,13 @@
 
 import { SCHEMA_VERSION } from './meta.js';
 import {
-  createCombo, createLayer, createStirrup, DEFAULT_STIRRUP_DIA,
+  createCombo, createLayer, createStirrup, DEFAULT_STIRRUP_DIA, spacingLayerToBars,
   COMBO_TYPES, recomputeAutoDc, stackedDc, stirrupCoverDia, stirrupSideDia,
   autoComboName,
   isAutoComboName,
   barArea, layerArea, layerRows, normaliseRowFields,
 } from './rebar.js';
-import { allowedAnalyses, derived, SLAB_WIDTH } from './section.js';
+import { allowedAnalyses, barGeometry, derived, SLAB_WIDTH } from './section.js';
 import { normalizePolygon, polygonBounds, rectanglePolygon } from './polygon.js';
 import {
   CEMENT_CLASSES, CREEP_DEFAULTS, EXPOSURE_CLASSES, PRESTRESS_STAGE_DEFAULTS, SLS_DEFAULTS,
@@ -1221,8 +1221,17 @@ export function createStore(initial) {
       const layers = state.layers.slice();
       layers.splice(at, 0, copy);
       state = cloneState({ ...state, layers });
+      // Et platelag (per meter) i en bjelke kopieres ikke som et NYTT platelag
+      // (sluttrunden, punkt 1): kopien blir så mange jern som får plass.
+      if (state.sectionType !== 'slab' && copy.mode === 'spacing') {
+        const patch = spacingLayerToBars(copy, barGeometry(state), state);
+        state = cloneState({
+          ...state,
+          layers: state.layers.map((l) => (l.id === copy.id ? normaliseRowFields({ ...l, ...patch }) : l)),
+        });
+      }
       notify();
-      return copy;
+      return state.layers.find((l) => l.id === copy.id);
     },
 
     removeLayer(id) {

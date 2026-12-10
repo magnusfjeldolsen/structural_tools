@@ -73,7 +73,7 @@ import { bindNumericInput, evaluate } from './numeric-input.js';
 import { aswPerSpacing, hasSlsCombo, layerArea, layerBarCount, layerDepth, recomputeAutoDc,
   stackedDc, suggestedDc, totalArea, totalAswPerSpacing,
   barPlacementOpts, barPositions, layerRows, layerSpan, minClearBetween, resolveRows, rowLinkProblem, sharedRowId,
-  stirrupCoverDia, stirrupKind, STIRRUP_KINDS } from './rebar.js';
+  stirrupCoverDia, stirrupKind, STIRRUP_KINDS, barsFitAtSpacing, spacingLayerToBars } from './rebar.js';
 import { activeComboTheta, allowedAnalyses, axialForcesPresent, barGeometry, derived, minShearChord, sectionHeight, sectionPolygon, sectionWidth,
   thetaFor, validate } from './section.js';
 import { parseSectionDocument, polygonProps, rectanglePolygon, toSectionDocument } from './polygon.js';
@@ -588,6 +588,10 @@ function parseGroup(seg, isSlab) {
   }
 
   const beamSpacing = !isSlab && spacing !== null && count !== null;
+  // c/c UTEN antall i en bjelke (sluttrunden, punkt 1): så mange jern som får plass
+  // (`barsFitAtSpacing`), ikke et platelag per meter. Antallet finnes først når laget
+  // står i snittet, så `applyShorthand` regner det ut; `fit` sier at det skal skje.
+  const beamFit = !isSlab && spacing !== null && count === null;
   if (yOffset !== null && !beamSpacing) {
     return {
       error: isSlab
@@ -596,7 +600,10 @@ function parseGroup(seg, isSlab) {
     };
   }
   let group;
-  if (spacing !== null && !beamSpacing) {
+  if (beamFit) {
+    if (!(spacing > 0)) return { error: 'The c/c must be larger than 0.' };
+    group = { mode: 'bars', dia, count: 1, spacing, fit: true };
+  } else if (spacing !== null && !beamSpacing) {
     if (!(spacing > 0)) return { error: 'The c/c must be larger than 0.' };
     group = { mode: 'spacing', dia, spacing };
   } else {
@@ -614,13 +621,14 @@ function parseGroup(seg, isSlab) {
 /** Gruppene i en tolket linje — `groups` når det er flere, ellers den flate formen. */
 function shorthandGroups(p) {
   if (Array.isArray(p.groups) && p.groups.length) return p.groups;
-  const { mode, dia, count, spacing, y_offset } = p;
+  const { mode, dia, count, spacing, y_offset, fit } = p;
   const g = { mode, dia };
   if (mode === 'spacing') g.spacing = spacing;
   else {
     g.count = count;
     if (Number(spacing) > 0) g.spacing = spacing;
     if (Number(y_offset)) g.y_offset = y_offset;
+    if (fit) g.fit = true;
   }
   return [g];
 }
@@ -640,12 +648,24 @@ function shorthandGroups(p) {
  */
 export function applyShorthand(store, p) {
   const ids = [];
-  shorthandGroups(p).forEach((g, k) => {
+  const groups = shorthandGroups(p);
+  groups.forEach((g, k) => {
     const rowWith = k === 0 ? p.row_with : ids[0];
-    const layer = store.addLayer({ ...g, edge: p.edge, ...(rowWith ? { row_with: rowWith } : {}) });
+    const { fit: _fit, ...fields } = g;
+    const layer = store.addLayer({ ...fields, edge: p.edge, ...(rowWith ? { row_with: rowWith } : {}) });
     ids.push(layer.id);
   });
   if (p.dcGiven && !p.row_with) store.updateLayer(ids[0], { dc: p.dc });
+  // c/c uten antall i en bjelke: antallet som får plass, regnet når laget står i
+  // raden (med sin d_c og sine naboer) — i rekkefølge, så en gruppe nr. 2 med samme
+  // c/c flettes inn mellom jernene til nr. 1 (`barsFitAtSpacing`).
+  groups.forEach((g, k) => {
+    if (!g.fit) return;
+    const st = store.getState();
+    const layer = st.layers.find((l) => l.id === ids[k]);
+    const fit = barsFitAtSpacing(layer, barGeometry(st), st);
+    store.updateLayer(ids[k], { count: fit.count, ...(fit.y_offset ? { y_offset: fit.y_offset } : {}) });
+  });
   return ids;
 }
 
@@ -837,8 +857,17 @@ export function shorthandPreview(p, state = {}) {
   const plan = planShorthand(p, state);
   if (p.error) return `<span class="text-rose-400">✕ ${plan.errors[0]}</span>`;
   const q = plan.parsed;
-  const groups = shorthandGroups(q);
+  // Gruppene slik de BLIR lagt inn: et antall som regnes ut (`fit`) står først i
+  // lagene `planShorthand` la inn på kopien, ikke i den tolkede linja.
   const added = plan.added;
+  const groups = shorthandGroups(q).map((g, k) => (g.fit && added[k]
+    ? { ...g, count: added[k].count, ...(Number(added[k].y_offset) ? { y_offset: added[k].y_offset } : {}) }
+    : g));
+  const fitText = (g, k) => {
+    if (!g.fit || !added[k]) return '';
+    const f = barsFitAtSpacing(added[k], barGeometry(plan.next), plan.next);
+    return ` (fits ${f.count} in ${fmtNumber(f.inner_width, 0)} mm${f.interleaved_with ? `, interleaved with ${esc(f.interleaved_with)}` : ''})`;
+  };
   const dcText = (l) => fmtNumber(l.dc, 1);
   const dcPart = `d<sub>c</sub> ${[...new Set(added.map(dcText))].join(' / ')}${q.dcGiven ? '' : ' (derived 🔒)'}`;
   const area = groups.reduce((sum, g) => sum + layerArea(g), 0);
@@ -852,8 +881,8 @@ export function shorthandPreview(p, state = {}) {
       + `${q.edge === 'bottom' ? 'Bottom' : 'Top'} · ${dcPart} · A<sub>s</sub> ${fmtArea(area)} mm²${tail}`;
   }
 
-  const parts = [groups.map((g) => (g.mode === 'bars'
-    ? `${g.count} × Ø${g.dia}${Number(g.spacing) > 0 ? ` c/c ${fmtNumber(g.spacing, 0)}` : ''}${Number(g.y_offset) ? ` o${fmtNumber(g.y_offset, 0)}` : ''}`
+  const parts = [groups.map((g, k) => (g.mode === 'bars'
+    ? `${g.count} × Ø${g.dia}${Number(g.spacing) > 0 ? ` c/c ${fmtNumber(g.spacing, 0)}` : ''}${Number(g.y_offset) ? ` o${fmtNumber(g.y_offset, 0)}` : ''}${fitText(g, k)}`
     : `Ø${g.dia} c/c ${fmtNumber(g.spacing, 0)}`)).join(' + ')];
   parts.push(q.edge === 'bottom' ? 'Bottom' : 'Top');
   if (q.row_with) parts.push(`same row as ${esc(q.row_with)}`);
@@ -980,7 +1009,7 @@ export function validationDetail(issue, state = {}) {
         : '';
     }
     case 'spacing_layer_in_beam': {
-      const v = nums(/(\d+(?:\.\d+)?) mm²\/m/g);
+      const v = nums(/(\d+(?:\.\d+)?) mm²\/m\b/g);
       const w = nums(/(\d+(?:\.\d+)?) mm bred/g);
       const n = msg.match(/(\d+) jern/);
       return v.length && w.length
@@ -3036,6 +3065,11 @@ export function createUI(deps) {
       } else if (rowProblems.has(layer)) {
         rowTag = `<span class="text-amber-300">row link ignored</span>`;
       }
+      // Et platelag (per meter) i en bjelke (sluttrunden, punkt 1): arealet er per
+      // meter bredde, ikke bjelkens. Det skal synes i lista, ikke bare i en melding.
+      if (!isSlab && layer.mode === 'spacing') {
+        rowTag = `<span class="text-amber-300" title="Counted per metre of width, whatever the beam width is">per metre — not this beam's width</span>`;
+      }
       // Selve radformen ligger i `layerRowHtml` på modulnivå. Her bygges bare
       // tallene, og de bygges ÉN gang hver: `area`, `d` og `n` over er de
       // eneste kildene til A_s, d og antall jern i denne raden.
@@ -3093,6 +3127,7 @@ export function createUI(deps) {
             </div>
           </div>
         </div>
+        ${perMetreNotice(layer, state)}
         ${rowPlacementEditor(layer, state)}
         <div class="max-w-md">
           <span class="field-label">d<sub>c</sub> — edge to bar CENTRE [mm]</span>
@@ -3178,6 +3213,21 @@ export function createUI(deps) {
         </div>
         ${cc ? `<label><span class="field-label">c/c [mm]</span><input type="text" inputmode="text" data-rf="spacing" data-l="${id}" value="${fmtInput(layer.spacing, 1)}" aria-label="Bar spacing c/c"></label>
         <label><span class="field-label">Offset from centre [mm]</span><input type="text" inputmode="text" data-rf="y_offset" data-l="${id}" value="${fmtInput(layer.y_offset || 0, 1)}" aria-label="Sideways offset"></label>` : ''}
+      </div>`;
+  }
+
+  /**
+   * Et platelag (`Ø c/c`, per meter) i en bjelke (sluttrunden, punkt 1): sier hva det
+   * regnes som, med tallene, og tilbyr én knapp som gjør det om til så mange jern som
+   * får plass. Lag fra før regnes som før til brukeren trykker.
+   */
+  function perMetreNotice(layer, state) {
+    if (layer.mode !== 'spacing' || state.sectionType === 'slab') return '';
+    const conv = spacingLayerToBars(layer, barGeometry(state), state);
+    const id = esc(layer.id);
+    return `<div class="max-w-md rounded border border-amber-700/60 bg-amber-950/30 px-2 py-1.5 text-[11px] text-amber-200" data-per-metre="${id}">
+        Counted per metre width: ${fmtArea(layerArea(layer))} mm²/m, but the beam is ${fmtNumber(sectionWidth(state), 0)} mm wide.
+        <button type="button" class="chip !text-[11px] ml-1" data-convert="${id}">Convert to ${barsText(conv.count)}</button>
       </div>`;
   }
 
@@ -3369,9 +3419,27 @@ export function createUI(deps) {
         setLayerValue(el.dataset.l, field, field === 'y_offset' && value === 0 ? undefined : value);
       }, field === 'spacing' ? { min: 1 } : {});
     });
+    host.querySelectorAll('[data-convert]').forEach((el) => {
+      el.onclick = () => {
+        const st = store.getState();
+        const layer = st.layers.find((l) => l.id === el.dataset.convert);
+        if (!layer) return;
+        store.updateLayer(layer.id, spacingLayerToBars(layer, barGeometry(st), st));
+        invalidate(); render();
+      };
+    });
     host.querySelectorAll('input[data-f]').forEach((el) => {
       bindNumericInput(el, (value) => {
         if (value === null) { render(); return; }
+        // En ny c/c i et platelag i en BJELKE er en c/c uten antall: den blir n jern
+        // som får plass (sluttrunden, punkt 1), ikke et nytt tall per meter.
+        const st = store.getState();
+        const layer = st.layers.find((l) => l.id === el.dataset.l);
+        if (el.dataset.f === 'spacing' && layer && layer.mode === 'spacing' && st.sectionType !== 'slab') {
+          store.updateLayer(layer.id, spacingLayerToBars({ ...layer, spacing: value }, barGeometry(st), st));
+          invalidate(); render();
+          return;
+        }
         setLayerValue(el.dataset.l, el.dataset.f, value);
       }, el.dataset.f === 'count' ? { min: 1, integer: true } : { min: 0.01 });
     });

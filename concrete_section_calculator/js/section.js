@@ -40,6 +40,7 @@ import {
   layersOnEdge,
   layerSpan,
   legGap,
+  spacingLayerToBars,
   minClearBetween,
   minClearDistance,
   outerStirrupIndex,
@@ -847,6 +848,25 @@ export function validate(state = {}) {
       }
     }
   });
+
+  // --- 1c. Platelag (per meter) i en bjelke (sluttrunden, punkt 1) ---
+  // Et `Ø c/c s`-lag gir A_s = 1000/s·A_jern uansett bredde. Det er platemodellen, og
+  // i en bjelke betyr det at arealet ikke har noe med bjelkens bredde å gjøre — MÅLT:
+  // Ø12 c200 i en 400 mm bjelke ga 565 mm², jern tegnet utenfor betongen og alle
+  // kontroller grønne. Slike lag kan ikke lenger lages i en bjelke (korthånden og
+  // editoren gjør c/c uten antall om til n jern), men en lagret fil kan ha dem, og
+  // de regnes som før (bit-identisk). Her sies det fra, med tallene.
+  if (state.sectionType !== 'slab') {
+    layers.forEach((layer, i) => {
+      if (layer.mode !== 'spacing') return;
+      const conv = b > 0 ? spacingLayerToBars(layer, barGeometry(state), state) : null;
+      out.push(issue('spacing_layer_in_beam', 'warning',
+        `Lag ${layer.id || i + 1}: Ø${layer.dia} c/c ${layer.spacing} regnes per meter bredde: `
+          + `${layerArea(layer).toFixed(0)} mm²/m, men bjelken er ${Math.round(b)} mm bred — gjør om til `
+          + `${conv ? `${conv.count} jern` : 'et antall jern'}.`,
+        `layers.${i}.spacing`));
+    });
+  }
 
   // --- 5a. Fri avstand i raden, jern for jern (v6 §1.1) ---
   out.push(...rowSpacingIssues(state, rows.filter((r) => r.layers.some((l) => placedByRow.has(l)))));
