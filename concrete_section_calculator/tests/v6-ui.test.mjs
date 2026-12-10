@@ -21,6 +21,7 @@ import { buildReportHtml } from '../js/report.js';
 import {
   CODE_MESSAGES, ENGINE_CODES, VALIDATION_CODES, checkRows, describeWarning, messageForCode,
   shearDetailingRows, shearRowLines, shearRowsMode, SHEAR_ROW_COLUMNS, shearRowCells,
+  CHECK_LABELS, OPTIONAL_CHECKS, crackSpacingNote,
 } from '../js/results.js';
 import {
   EXAMPLE_FILES, SHORTHAND_HELP, STIRRUP_LEGS_HELP, applyShorthand, barsText, issueFlags, wideBeamSummary, issueTarget, stirrupLegsText, validationDetail, exampleUrl, layerRowHtml, parseShorthand, planShorthand, shearPanel, shearRowsHtml,
@@ -644,3 +645,62 @@ for (const name of NAMES) {
     }
   });
 }
+
+/* ---------- Oppfølging fra modellrunden (10b6fbc, 791a53b, 41c941e) ---------- */
+
+test('oppfølging: nye koder og kontroll har engelsk tekst; 9.2.2(4) er valgfri', () => {
+  assert.ok(VALIDATION_CODES.includes('stirrup_fywk_out_of_range'));
+  assert.match(CODE_MESSAGES.stirrup_fywk_out_of_range, /400–600 MPa/);
+  for (const c of ['stirrup_row_invalid', 'stirrup_row_spacing_invalid', 'stirrup_row_no_fywk',
+    'stirrup_row_leg_y_mismatch', 'stirrup_no_outer_row', 'stirrup_link_share_low']) {
+    assert.ok(ENGINE_CODES.includes(c), c);
+    assert.ok(typeof CODE_MESSAGES[c] === 'string' && CODE_MESSAGES[c].length > 40, c);
+  }
+  assert.ok(OPTIONAL_CHECKS.includes('stirrup_link_share_ok'));
+  assert.match(CHECK_LABELS.stirrup_link_share_ok, /0\.5·V_Ed \(EC2 9\.2\.2\(4\)\)/);
+  assert.ok(!checkRows({ all_ok: true }).some((r) => r.key === 'stirrup_link_share_ok'));
+  assert.equal(checkRows({ stirrup_link_share_ok: false }).find((r) => r.key === 'stirrup_link_share_ok').text, 'Not OK');
+  // s_t-teksten sier den nye regelen: tetteste serie + den ytre bøylens bein.
+  assert.match(CHECK_LABELS.stirrup_transverse_spacing_ok, /outer stirrup’s legs/);
+});
+
+test('oppfølging: blandet f_ywk viser A_sw/s,equiv mot minimum; lukkede bøyler mot 0.5·V_Ed', () => {
+  const sh = {
+    evaluated: true, V_Ed: 400e3, V_Rd_c: 150e3, st_actual: 300, st_max: 225,
+    asw_s: 1.2, asw_s_min: 0.9, asw_s_equiv: 1.05, asw_s_fywk: 525, asw_s_fywk_min: 450,
+    V_Rd_s_closed: 180e3,
+    rows: [
+      { id: 'S1', kind: 'outer', counted: true, fywd: 434.8 },
+      { id: 'S2', kind: 'link', counted: true, fywd: 347.8 },
+    ],
+  };
+  const rows = shearDetailingRows(sh);
+  const eq = rows.find((r) => r.key === 'asw_equiv');
+  assert.equal(eq.left, 1.05); assert.equal(eq.right, 0.9); assert.equal(eq.ok, true);
+  const cl = rows.find((r) => r.key === 'closed_share');
+  assert.equal(cl.left, 180); assert.equal(cl.right, 200); assert.equal(cl.ok, false);
+  // V_Ed ≤ V_Rd,c: kravet gjelder ikke.
+  const easy = shearDetailingRows({ ...sh, V_Ed: 100e3 }).find((r) => r.key === 'closed_share');
+  assert.equal(easy.ok, true); assert.match(easy.label, /not required/);
+  // Uten binder ingen 9.2.2(4)-rad; uten blandet f_ywk ingen equiv-rad.
+  const plain = { ...sh, rows: [{ id: 'S1', kind: 'outer', counted: true, fywd: 434.8 }] };
+  assert.ok(!shearDetailingRows(plain).some((r) => r.key === 'closed_share' || r.key === 'asw_equiv'));
+});
+
+test('oppfølging: rissavstanden s sier hva den bygger på for en delt platerad', () => {
+  assert.equal(crackSpacingNote({}), '');
+  assert.match(crackSpacingNote({ bar_spacing_basis: 'staggered_equal' }), /c\/c ÷ 2 — assumes the two groups .* perfectly staggered/);
+  assert.match(crackSpacingNote({ bar_spacing_basis: 'min_unequal' }), /smaller c\/c/);
+  assert.match(crackSpacingNote({ bar_spacing_basis: 'bounds', bar_spacing: 200, bar_spacing_lower: 66.7, sr_max_branch_from_bounds: true }),
+    /between 66\.7 .* and 200\.0 mm; the bounds straddle/);
+});
+
+test('oppfølging: bred bjelke spør inline (ingen confirm()), og knappeteksten lover ikke «same positions»', () => {
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  assert.doesNotMatch(src, /window\.confirm\(|\balert\(/);
+  assert.match(src, /store\.hasParkedBeam\(\)/);
+  assert.match(src, /id="slab-to-beam-replace"/);
+  assert.match(src, /id="slab-to-beam-cancel"/);
+  assert.doesNotMatch(src, /same bars and positions/);
+  assert.match(EXAMPLE_FILES.find((e) => e.file.startsWith('ex4')).title, /2-leg stirrup \(exceeds s_t,max\)/);
+});
