@@ -313,8 +313,20 @@ export function wideBeamSummary(res = {}) {
     return `${l.id}: Ø${fmtNumber(l.dia, 0)} c/c ${fmtNumber(l.spacing_before, 0)} → ${barsText(l.count)} (${area}, ${place})`;
   });
   const st = res.stirrup;
-  const stirrup = st ? `outer stirrup Ø${fmtNumber(st.dia, 0)} c/c ${fmtNumber(st.spacing, 0)}`
-    + (st.sl_max ? ` (s_l,max = ${fmtNumber(st.sl_max, 0)} mm)` : '') : '';
+  // Hvorfor bøyla ble som den ble (sluttrunden): c/c fra s_l,max, Ø fra ρ_w,min.
+  let stWhy = '';
+  if (st && st.sl_max) {
+    const cc = st.spacing >= 200 && st.sl_max >= 200
+      ? `c/c ${fmtNumber(st.spacing, 0)} is the maximum used (s_l,max = 0.75·d = ${fmtNumber(st.sl_max, 0)} mm)`
+      : `c/c ${fmtNumber(st.spacing, 0)} = s_l,max = 0.75·d = ${fmtNumber(st.sl_max, 0)} mm rounded down to 25 mm`;
+    const asw = Number.isFinite(st.asw_s) && Number.isFinite(st.asw_s_min)
+      ? `A_sw/s ${fmtNumber(st.asw_s, 3)} ≥ ρ_w,min·b_w ${fmtNumber(st.asw_s_min, 3)} mm²/mm` : '';
+    const dia = st.dia_reason === 'rho_w_min'
+      ? `Ø${fmtNumber(st.dia, 0)} because Ø${fmtNumber(st.default_dia, 0)} at that c/c is below ρ_w,min (EC2 9.2.2(5))${asw ? `; ${asw}` : ''}`
+      : `Ø${fmtNumber(st.dia, 0)} is the default stirrup${asw ? ` and meets ρ_w,min (${asw})` : ''}`;
+    stWhy = ` (${cc}; ${dia})`;
+  }
+  const stirrup = st ? `outer stirrup Ø${fmtNumber(st.dia, 0)} c/c ${fmtNumber(st.spacing, 0)}${stWhy}` : '';
   return `Converted to a 1000 mm wide beam${res.replacedParkedBeam ? ' (replaced the earlier beam)' : ''}: `
     + [...parts, stirrup].filter(Boolean).join('; ')
     + '. Inner stirrups are not added — see the s_t check. Switch to Slab to get the slab back.';
@@ -799,12 +811,25 @@ export function planShorthand(p, state = {}) {
       notes.push(`offset ${fmtNumber(fixed.off, 0)} mm (auto), interleaved`);
     }
   }
-  if (hit) {
+  if (hit && hit.worst.a.layer.id === hit.worst.b.layer.id) {
+    // Jern i SAMME gruppe for nære hverandre: gruppen får ikke plass. MÅLT før: «+ 20Ø20 b»
+    // ga «collides with the other group: Ø20 (L10) and Ø20 (L10) …» — en gruppe som
+    // kolliderte med seg selv, under en id som ikke fantes ennå.
+    const w = hit.worst;
+    const n = Number(w.a.layer.count) || barsText(layerBarCount(w.a.layer));
+    const gap = w.free < 0 ? `the bars overlap by ${fmtNumber(-w.free, 1)} mm` : `clear distance ${fmtNumber(w.free, 1)} mm`;
+    errors.push(`${esc(String(n))} bars do not fit: ${gap} &lt; ${fmtNumber(w.need, 1)} mm (EC2 8.2(2)) — use fewer bars, a larger c/c or a separate row`);
+  } else if (hit) {
     const other = sim.ids.includes(hit.worst.a.layer.id) ? hit.worst.b : hit.worst.a;
     const mine = other === hit.worst.a ? hit.worst.b : hit.worst.a;
     const step = Number(mine.layer.spacing) > 0 ? Number(mine.layer.spacing) / 2 : 100;
-    const who = sim.ids.includes(other.layer.id) ? 'the other group' : other.layer.id;
-    errors.push(`collides with ${esc(who)}: ${esc(clearanceText(hit.worst, hit.failing))} — `
+    const who = sim.ids.includes(other.layer.id) ? 'the other new group' : other.layer.id;
+    // Et lag som ennå ikke er lagt inn, heter «new», ikke id-en kopien fikk.
+    const name = (bar) => `Ø${fmtNumber(bar.dia, 0)} (${sim.ids.includes(bar.layer.id) ? 'new' : bar.layer.id})`;
+    const gap = hit.worst.free < 0 ? `overlap by ${fmtNumber(-hit.worst.free, 1)} mm` : `have ${fmtNumber(hit.worst.free, 1)} mm clear`;
+    const text = `${name(hit.worst.a)} and ${name(hit.worst.b)} ${gap}, EC2 8.2(2) needs ${fmtNumber(hit.worst.need, 1)} mm`
+      + (hit.failing > 1 ? ` (${hit.failing} neighbouring pairs too close)` : '');
+    errors.push(`collides with ${esc(who)}: ${esc(text)} — `
       + (offsetOutside
         ? `an offset of ${fmtNumber(step, 0)} would put bars outside the stirrup — use fewer bars or a separate row`
         : Number(mine.layer.spacing) > 0 ? `add an offset, e.g. o${fmtNumber(step, 0)}` : 'use fewer bars or a separate row'));
@@ -3552,11 +3577,11 @@ export function createUI(deps) {
             // kan ikke styles eller testes. Det spørres bare når en bjelke er parkert.
             ? `<span class="text-[12px] text-amber-200">You already have a beam from before you switched to Slab. Replace it with the wide beam?</span>` +
               `<button type="button" id="slab-to-beam-replace" class="px-2.5 py-1.5 rounded bg-amber-700 hover:bg-amber-600 border border-amber-600 text-xs text-white">Replace beam</button>` +
-              `<button type="button" id="slab-to-beam-cancel" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-xs text-slate-200">Keep it</button>`
+              `<button type="button" id="slab-to-beam-cancel" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-xs text-slate-200">Keep the earlier beam (cancel)</button>`
             : `<button type="button" id="slab-to-beam" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-xs text-slate-200" ` +
-              `title="Each Ø c/c layer becomes round(1000/c/c) bars in a 1000 mm wide beam, and an outer stirrup is added">Calculate as wide beam</button>` +
-              `<span class="text-[11px]">Need stirrups? Converts to a 1000 mm wide beam: each Ø c/c layer becomes round(1000 / c/c) bars ` +
-              `(the area changes by the rounding), shared rows are interleaved automatically, and one outer stirrup is added — ` +
+              `title="Each Ø c/c layer becomes ceil(1000/c/c) bars in a 1000 mm wide beam, and an outer stirrup is added">Calculate as wide beam</button>` +
+              `<span class="text-[11px]">Need stirrups? Converts to a 1000 mm wide beam: each Ø c/c layer becomes ceil(1000 / c/c) bars ` +
+              `(rounded up, so the area never drops), shared rows are interleaved automatically, and one outer stirrup is added — ` +
               `inner stirrups may be needed for s<sub>t</sub>. The slab is kept and comes back when you switch to Slab.</span>`) +
           `</div></div>`
         : `<div class="px-3 py-3 text-[12px] text-slate-500">No stirrups. The shear capacity is then ` +
@@ -4159,7 +4184,17 @@ export function createUI(deps) {
    *        kaster aldri
    */
   function applyDocument({ state, notes }) {
-    if (state) store.replaceState(state);
+    if (state) {
+      store.replaceState(state);
+      // ALDRI et gammelt svar ved siden av et nytt snitt (sluttrunden): `replaceState`
+      // nuller resultatet, men en kjøring som var i gang da fila/eksemplet kom, kan
+      // lande etterpå — `main.js` forkaster den. `invalidate()` her i tillegg, så
+      // stien har ett sted som sier det.
+      invalidate();
+      conversionNote = '';
+      confirmWideBeam = false;
+      editing = null;
+    }
     renderDocNotes(notes);
     // §2.6: en innlastet fil med θ = 30° skal ikke skjule nettopp det som gjør
     // den fila spesiell. Kalles FØR `render()`, så den første opptegningen
@@ -5149,6 +5184,8 @@ export function createUI(deps) {
       // laget (§3.4) og er fortsatt gyldig. Resultatet gjelder derimot et
       // annet tverrsnitt.
       invalidate();
+      // Kvitteringen for «Calculate as wide beam» gjelder snittet den ble laget for.
+      conversionNote = '';
       editing = null;
       render();
     });
