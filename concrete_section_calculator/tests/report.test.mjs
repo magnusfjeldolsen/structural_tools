@@ -1541,3 +1541,49 @@ test('rapporten: λ er den radielle UTNYTTELSEN, faktoren står på egen rad', a
   assert.equal(rowOf('Load factor to the envelope'), Number(rad.lambda.toFixed(3)));
   assert.ok(!ch5.includes('η_radial'), 'η er den vertikale utnyttelsen og skal ikke gjenbrukes her');
 });
+
+/* ------------------------------------------------------------------ *
+ * v6 (sak #102): bøyleradtabellen og figurens bøyleetikett på papiret
+ * ------------------------------------------------------------------ */
+
+import { SHEAR_ROW_COLUMNS, shearRowCells, shearRowLines, shearDetailingRows } from '../js/results.js';
+import { fromDocument as fromDocV6 } from '../js/serialize.js';
+
+const v6Json = (p) => JSON.parse(readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8'));
+const v6State = (n) => fromDocV6(v6Json(`../examples/${n}.json`)).state;
+const v6Res = (n) => v6Json(`./fixtures/v6-result-${n}.json`);
+const firstShear = (res) => (res.bending?.combinations || []).map((c) => c.shear).find((s) => s && Array.isArray(s.rows));
+
+test('rapporten: bøyleradtabellen har skjermens kolonner og celler, også «counted»', () => {
+  const name = 'ex2-beam-interleaved-and-link';
+  const state = v6State(name);
+  const html = buildReportHtml(state, v6Res(name));
+  const sh = firstShear(v6Res(name));
+  assert.ok(sh, 'fixturen har rad-for-rad-skjær');
+  for (const c of SHEAR_ROW_COLUMNS) assert.ok(html.includes(`>${c.label.replace(/&/g, '&amp;')}<`), `kolonnen ${c.label}`);
+  for (const l of shearRowLines(sh, state.shear.stirrups)) {
+    const cells = shearRowCells(l);
+    assert.equal(cells.length, SHEAR_ROW_COLUMNS.length);
+    // f_ywd med én desimal på skjerm og papir — før «435» det ene stedet og «434.8» det andre.
+    assert.match(cells[6], /^\d+\.\d$/);
+    for (const c of cells) assert.ok(html.includes(c), `cellen «${c}» mangler i rapporten`);
+  }
+  assert.ok(!html.includes('(not counted)'), 'statusen står i én kolonne, ikke to');
+});
+
+test('s_t vises med merknaden om rader med større c/c', () => {
+  const sh = firstShear(v6Res('ex2-beam-interleaved-and-link'));
+  const st = shearDetailingRows(sh).find((r) => r.key === 'st');
+  assert.match(st.label, /rows at a larger c\/c are not counted/);
+  const html = buildReportHtml(v6State('ex2-beam-interleaved-and-link'), v6Res('ex2-beam-interleaved-and-link'));
+  assert.match(html, /rows at a larger c\/c are not counted/);
+});
+
+test('rapportfiguren: bøyleetiketten er mørk og i målskriftens størrelse', () => {
+  const name = 'ex4-reference-single-group';
+  const html = buildReportHtml(v6State(name), v6Res(name));
+  const m = /font-size="([\d.]+)" fill="([^"]+)">Ø12 c\/c 200 \(2 legs\)</.exec(html);
+  assert.ok(m, 'bøyleetiketten finnes i rapportfiguren');
+  assert.equal(m[2], '#18181b');
+  assert.equal(Number(m[1]), 2.2);
+});
