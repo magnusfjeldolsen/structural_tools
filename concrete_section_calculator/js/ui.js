@@ -881,7 +881,8 @@ const V6_LOCATED_CODES = new Set([
   'row_with_dangling', 'row_with_cycle', 'row_with_other_edge', 'row_with_prestress',
   'row_with_mode_mismatch', 'row_bars_too_close', 'row_bars_outside_stirrup',
   'stirrup_kind_invalid', 'stirrup_legs_invalid', 'stirrup_leg_y_invalid',
-  'stirrup_row_spacing_ignored',
+  'stirrup_row_spacing_ignored', 'stirrup_legs_too_close', 'stirrup_leg_without_bar',
+  'spacing_layer_in_beam',
 ]);
 
 /** « (layer L2)» / « (stirrup row S2)» for en v6-kode, ellers tom streng. HTML-escapet. */
@@ -963,6 +964,28 @@ export function validationDetail(issue, state = {}) {
     case 'stirrup_row_spacing_ignored': {
       const v = nums(/(\d+(?:\.\d+)?) mm/g);
       return v.length >= 2 ? `s = ${fmtNumber(v[0], 0)} mm > s_l,max = 0.75·d = ${fmtNumber(v[1], 1)} mm (EC2 9.2.2(6))` : '';
+    }
+    case 'stirrup_legs_too_close': {
+      const v = nums(/(-?\d+(?:\.\d+)?) mm/g);
+      const ys = nums(/y = (-?\d+(?:\.\d+)?)/g);
+      return v.length >= 2 && ys.length >= 2
+        ? `legs at y = ${fmtNumber(ys[0], 1)} and ${fmtNumber(ys[1], 1)} mm are ${fmtNumber(v[0], 1)} mm apart, need ≥ ${fmtNumber(v[1], 1)} mm — use fewer legs`
+        : '';
+    }
+    case 'stirrup_leg_without_bar': {
+      const ys = nums(/y = (-?\d+(?:\.\d+)?) mm/g);
+      const many = msg.match(/\((\d+) bein uten jern\)/);
+      return ys.length
+        ? `leg at y = ${fmtNumber(ys[0], 1)} mm wraps no bar${many ? ` (${many[1]} legs without a bar)` : ''} — use fewer legs or more bars`
+        : '';
+    }
+    case 'spacing_layer_in_beam': {
+      const v = nums(/(\d+(?:\.\d+)?) mm²\/m/g);
+      const w = nums(/(\d+(?:\.\d+)?) mm bred/g);
+      const n = msg.match(/(\d+) jern/);
+      return v.length && w.length
+        ? `counted per metre width: ${fmtNumber(v[0], 0)} mm²/m, but the beam is ${fmtNumber(w[0], 0)} mm wide — convert to ${n ? `${n[1]} bars` : 'n bars'}`
+        : '';
     }
     case 'stirrup_legs_spacing_exceeds_max': {
       const v = nums(/(\d+(?:\.\d+)?) mm/g);

@@ -911,6 +911,16 @@ function autoLegSlotOwners(rows, outerIdx, manualOf) {
 }
 
 /**
+ * Minste senteravstand mellom to bøylebein [mm]: halve summen av diameterne pluss
+ * minste fri avstand etter EC2 8.2(2) (`minClearBetween`, samme regel som for jern).
+ * Brukes både når beina plasseres og når `validate()` kontrollerer dem, så de to
+ * ikke kan være uenige om hva «for nær» er.
+ */
+export function legGap(diaA, diaB, spacing = {}) {
+  return (Number(diaA || 0) + Number(diaB || 0)) / 2 + minClearBetween(diaA, diaB, spacing);
+}
+
+/**
  * ENESTE kilde til bøylebeinenes posisjoner (v6 §1.2) — figuren, payloadens
  * `leg_y` og `s_t`-kontrollen leser alle herfra.
  *
@@ -1030,23 +1040,103 @@ export function stirrupLegPositions(state = {}, geometry) {
     // to plasser aldri konkurrere om samme jern (vinduet er < pitch/2), og et jern finnes
     // for den ene plassen nøyaktig når speilet finnes for den andre — så de gamle beina
     // er uendret.
-    const result = new Array(slots.length);
+    // DET ENKLE OPPSETTET (én ytre rad, alle tilstander fra før v6): den gamle løkka,
+    // linje for linje — figuren for gamle tilstander skal være bit-identisk.
+    function snapSimple() {
+      const result = new Array(n);
+      for (let j = 0; j < Math.floor(n / 2); j++) {
+        const k = n - 1 - j;
+        const a = findSnap(j, null);
+        const b2 = a === null ? null : findSnap(k, a);
+        const both = a !== null && b2 !== null;
+        result[j] = { y: both ? a : evenAt(j), snapped: both };
+        result[k] = { y: both ? b2 : evenAt(k), snapped: both };
+        taken.push(result[j].y, result[k].y);
+      }
+      if (n % 2 === 1) {
+        const j = (n - 1) / 2;
+        const s = findSnap(j, null);
+        result[j] = { y: s === null ? evenAt(j) : s, snapped: s !== null };
+        taken.push(result[j].y);
+      }
+      return result;
+    }
+    // FLERE RADER (sluttrunden): beina skal ALDRI falle oppå hverandre eller bytte
+    // rekkefølge. MÅLT før: 169 av 3000 tilfeldige bjelker hadde to bein < 8 mm fra
+    // hverandre uten en eneste melding (b = 400, 6Ø20, indre 4 bein + binder 2 bein ga
+    // indre ±29/±87 og bindere ±22,9; en lukket bøyle ble 4,4 mm bred). Årsaken var at
+    // hvert bein snappet til nærmeste jern uansett hvor naboene sto.
+    //
+    // Nå: speilparene tas utenfra og inn som før, men hvert bein må ligge minst
+    // `legGap` fra naboen til venstre og la det være plass til ALLE beina som ennå
+    // ikke er plassert mellom seg og naboen til høyre. Et bein som ikke får et eget
+    // jern innenfor det vinduet, får en jevn plass mellom sine plasserte naboer. Paret
+    // snappes begge eller ingen. Rekkefølgen kan da ikke snu, og to bein kan bare bli
+    // for nære når det rett og slett er for mange bein for bredden — det sier
+    // `validate()` fra om (`stirrup_legs_too_close`).
+    function snapOrdered() {
+      const result = new Array(n);
+      const diaOf = (j) => (j < 0 || j >= n ? frameDia : Math.max(0, Number(rows[slots[j]].dia) || 0));
+      const gap = (a, b2) => legGap(diaOf(a), diaOf(b2), state.spacing);
+      const posOf = (j) => (j < 0 ? y0 : j >= n ? y1 : result[j].y);
+      // Summen av minsteavstandene fra bein `a` til bein `b2` gjennom alle mellom.
+      const chain = (a, b2) => {
+        let sum = 0;
+        for (let i = a; i < b2; i++) sum += gap(i, i + 1);
+        return sum;
+      };
+      const manual = taken.slice();
+      const pick = (j, target, lo, hi, also, prefer = target) => {
+        const rowIdx = slots[j];
+        const dia = diaOf(j);
+        const wraps = stirrupKind(rows[rowIdx], rowIdx) !== 'outer';
+        const touch = hookable.reduce((mx, p) => Math.max(mx, (p.dia + dia) / 2), 0);
+        let best = wraps ? Infinity : Math.min(pitch / 2, 1.5 * touch);
+        let snap = null;
+        for (const bar of hookable) {
+          if (wraps && (Math.abs(bar.y - y0) <= (bar.dia + frameDia) / 2 + 1e-6
+            || Math.abs(bar.y - y1) <= (bar.dia + frameDia) / 2 + 1e-6)) continue;
+          if (bar.y < lo - 1e-9 || bar.y > hi + 1e-9) continue;
+          if (also !== null && Math.abs(bar.y - also) < 1e-9) continue;
+          if (manual.some((y) => Math.abs(y - bar.y) < legGap(dia, dia, state.spacing) - 1e-9)) continue;
+          const d = Math.abs(bar.y - target);
+          // Like langt fra målet: ta jernet nærmest speilbildet av parets første bein,
+          // så paret blir symmetrisk når jernene er det (målt før: 15Ø20 ga en indre
+          // bøyle i [−98,6, 49,3] fordi to jern lå nøyaktig like langt fra målet).
+          const tie = snap !== null && Math.abs(d - best) < 1e-6;
+          if (tie ? Math.abs(bar.y - prefer) < Math.abs(snap - prefer) - 1e-9 : d < best) {
+            best = Math.min(best, d);
+            snap = bar.y;
+          }
+        }
+        return snap;
+      };
+      let j = 0;
+      let k = n - 1;
+      while (j <= k) {
+        const L = posOf(j - 1);
+        const R = posOf(k + 1);
+        const c = k - j + 1;
+        const even = (i) => L + ((i - j + 1) * (R - L)) / (c + 1);
+        if (j === k) {
+          const s = pick(j, even(j), L + gap(j - 1, j), R - gap(j, j + 1), null);
+          result[j] = { y: s === null ? even(j) : s, snapped: s !== null };
+          break;
+        }
+        const a = pick(j, even(j), L + gap(j - 1, j), R - chain(j, k + 1), null);
+        const b2 = a === null ? null : pick(k, even(k), a + chain(j, k), R - gap(k, k + 1), a, L + R - a);
+        const both = a !== null && b2 !== null;
+        result[j] = { y: both ? a : even(j), snapped: both };
+        result[k] = { y: both ? b2 : even(k), snapped: both };
+        j += 1;
+        k -= 1;
+      }
+      return result;
+    }
     const n = slots.length;
-    for (let j = 0; j < Math.floor(n / 2); j++) {
-      const k = n - 1 - j;
-      const a = findSnap(j, null);
-      const b2 = a === null ? null : findSnap(k, a);
-      const both = a !== null && b2 !== null;
-      result[j] = { y: both ? a : evenAt(j), snapped: both };
-      result[k] = { y: both ? b2 : evenAt(k), snapped: both };
-      taken.push(result[j].y, result[k].y);
-    }
-    if (n % 2 === 1) {
-      const j = (n - 1) / 2;
-      const s = findSnap(j, null);
-      result[j] = { y: s === null ? evenAt(j) : s, snapped: s !== null };
-      taken.push(result[j].y);
-    }
+    const result = isSimpleStirrupSetup(state)
+      ? snapSimple()
+      : snapOrdered();
     slots.forEach((rowIdx, j) => auto.push({ rowIdx, y: result[j].y, snapped: result[j].snapped }));
   } else {
     // Ingen bredde å fordele over: beina står i midten, usnappet. Figuren
