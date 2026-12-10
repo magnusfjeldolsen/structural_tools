@@ -726,9 +726,9 @@ export const CODE_MESSAGES = Object.freeze({
     'ρ_w,min·b_w. This applies only where stirrups are present at all — a section ' +
     'without shear reinforcement is not held to this minimum.',
   stirrup_legs_spacing_exceeds_max:
-    'With more than two legs, the spacing between legs exceeds s_t,max = ' +
-    'min(0.75·d, 600 mm) (EC2 9.2.2(8)). The outer legs still confine the section; ' +
-    'the concrete between the inner legs may not.',
+    'The largest spacing between neighbouring stirrup legs across the section exceeds ' +
+    's_t,max = min(0.75·d, 600 mm) (EC2 9.2.2(8)). The concrete between legs this far ' +
+    'apart is not held by the stirrups; add inner stirrups or links.',
   invalid_strut_angle:
     'The strut angle must be between 21.8° and 45° (EC2 6.2.3(2)).',
   stirrup_alpha_unsupported:
@@ -1098,12 +1098,62 @@ export function checkText(ok) {
 }
 
 /** Kontrolltabellen, ferdig sortert og oversatt. */
-export function checkRows(checks = {}) {
+export function checkRows(checks = {}, labels = {}) {
   const has = (key) => Object.prototype.hasOwnProperty.call(checks || {}, key);
   return CHECK_ORDER.filter((key) => !OPTIONAL_CHECKS.includes(key) || has(key)).map((key) => {
     const ok = Object.prototype.hasOwnProperty.call(checks || {}, key) ? checks[key] : null;
-    return { key, label: CHECK_LABELS[key], ok, text: checkText(ok) };
+    return { key, label: (labels && labels[key]) || CHECK_LABELS[key], ok, text: checkText(ok) };
   });
+}
+
+/** Etiketten for s_t-linja i det enkle oppsettet — ÉN rad, så ingen tale om serier. */
+export const SINGLE_ROW_ST_LABEL = 'Transverse leg spacing s_t ≤ s_t,max (EC2 9.2.2(8))';
+
+/**
+ * Kontrollene som VISES: motorens, pluss s_t-linja for ett enkelt bøyleoppsett når
+ * motoren ikke sendte den (`singleRowStCheck` i `section.js`, sluttrunden punkt 7).
+ *
+ * Den samlede vurderingen følger samme regel som motorens `_three_valued_and`: én
+ * `false` gjør `all_ok` usann. Uten det ville eksempel 4 stått med «s_t: Not OK» rett
+ * over «Overall assessment: OK» — og i flerradstilfellet er det motoren selv som setter
+ * `all_ok` usann for det samme bruddet.
+ *
+ * @param {object} checks  `result.checks`
+ * @param {{st_actual:number, st_max:number, ok:boolean}|null} st
+ * @returns {{checks: object, labels: object}}
+ */
+export function checksWithSingleRowSt(checks = {}, st = null) {
+  const base = checks || {};
+  if (!st || Object.prototype.hasOwnProperty.call(base, 'stirrup_transverse_spacing_ok')) {
+    return { checks: base, labels: {} };
+  }
+  const out = { ...base, stirrup_transverse_spacing_ok: st.ok };
+  if (st.ok === false && Object.prototype.hasOwnProperty.call(base, 'all_ok')) out.all_ok = false;
+  const label = `${SINGLE_ROW_ST_LABEL}: ${fmtNumber(st.st_actual, 0)} mm / ${fmtNumber(st.st_max, 0)} mm`;
+  return { checks: out, labels: { stirrup_transverse_spacing_ok: label } };
+}
+
+/**
+ * Etiketten for 9.2.2(4)-linja MED tallene (sluttrunden): «Closed stirrups carry ≥
+ * 0.5·V_Ed» alene sier ikke hvor nær grensa snittet er. Samme tall som
+ * `shearDetailingRows` (`V_Rd_s_closed` og `0,5·V_Ed`, kN). `{}` når kontrollen ikke
+ * finnes eller tallene mangler — da står den faste etiketten.
+ */
+export function linkShareCheckLabels(result) {
+  const sh = shearGoverningCombo(result)?.shear;
+  if (!result?.checks || !Object.prototype.hasOwnProperty.call(result.checks, 'stirrup_link_share_ok')) return {};
+  const closed = toNum(sh?.V_Rd_s_closed);
+  const vEd = toNum(sh?.V_Ed);
+  if (closed === null || vEd === null) return {};
+  return {
+    stirrup_link_share_ok: `${CHECK_LABELS.stirrup_link_share_ok}: V_Rd,s,closed ${fmtForceKN(closed)} kN / `
+      + `0.5·V_Ed ${fmtForceKN(0.5 * vEd)} kN`,
+  };
+}
+
+/** s_t,max fra motorens skjærsvar (skjær-dimensjonerende kombinasjon), eller `null`. */
+export function resultStMax(result) {
+  return toNum(shearGoverningCombo(result)?.shear?.st_max);
 }
 
 /** Retningen, med hvilken kant som er i trykk — det er dét man må vite. */

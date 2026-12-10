@@ -440,6 +440,44 @@ export function stirrupStActual(rows = [], slMax) {
 }
 
 /**
+ * s_t for ÉN bøylerad (det enkle oppsettet), til resultatvisningen (sluttrunden, punkt 7).
+ *
+ * Motoren sender `stirrup_transverse_spacing_ok` bare når payloaden har beinposisjoner
+ * (v6 §3.2), og en enkel rad har ingen — det er det som holder et gammelt svar
+ * byte-likt. MÅLT før: eksempel 4 (b = 1000, to bein i ±459) viste «Overall assessment:
+ * OK» med s_t = 918 mm mot s_t,max = 221 mm; bare en advarsel i skjemaet sa noe. Her
+ * regnes den samme kontrollen i resultatlaget, med de samme beina som figuren tegner
+ * (`stirrupLegPositions`) og den samme regelen som flerradstilfellet (`stirrupStActual`).
+ * Motoren endres ikke.
+ *
+ * @param {object} state
+ * @param {number} stMax  s_t,max fra motorens skjærsvar [mm]
+ * @returns {{st_actual:number, st_max:number, ok:boolean}|null}  `null` utenfor en
+ *   rektangulær bjelke med én enkel bøylerad, eller når et tall mangler
+ */
+export function singleRowStCheck(state, stMax) {
+  const max = Number(stMax);
+  if (!state || !(max > 0)) return null;
+  if (state.sectionType === 'slab' || state.sectionType === 'custom') return null;
+  const list = (state.shear || {}).stirrups || [];
+  if (list.length !== 1 || !isSimpleStirrupSetup(state)) return null;
+  const st = list[0] || {};
+  const ys = stirrupLegPositions(state, barGeometry(state))
+    .filter((l) => l.row_index === 0 && Number.isFinite(l.y))
+    .map((l) => l.y)
+    .sort((a, b) => a - b);
+  if (ys.length < 2) return null;
+  const row = {
+    id: st.id, kind: 'outer', dia: num(st.dia), legs: ys.length,
+    spacing: num(st.spacing), fywk: num(st.fywk), leg_y: ys,
+  };
+  // s_l,max spiller ingen rolle med én rad: den telles uansett (`stirrupRowsCounted`).
+  const { st_actual: gap } = stirrupStActual([row], Infinity);
+  if (gap === null) return null;
+  return { st_actual: gap, st_max: max, ok: gap <= max + 1e-9 };
+}
+
+/**
  * To advarsler om bøylebeina (sluttrunden):
  *
  * - `stirrup_legs_too_close`: to bein (automatiske eller manuelle `leg_y`) står
