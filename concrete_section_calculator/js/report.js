@@ -61,6 +61,8 @@ import { resolveRows } from './rebar.js';
 import {
   shearRowsMode,
   shearRowLines,
+  shearRowCells,
+  SHEAR_ROW_COLUMNS,
   shearDetailingRows,
   checkText as checkTextV6,
   DASH,
@@ -314,6 +316,9 @@ function figure(state, overlay, caption) {
       showDims: true,
       showLabels: true,
       overlay: overlay || null,
+      // Mørk bøyleetikett i målskriftens størrelse: skjermens nedtonede grå på
+      // 0,9 × målskrift forsvinner på et utskrevet ark.
+      stirrupLabel: 'strong',
     });
   } catch {
     svg = '';
@@ -822,29 +827,21 @@ function shearSection(result, state = {}) {
 function shearRowsTable(s, state) {
   if (!shearRowsMode(s)) return '';
   const lines = shearRowLines(s, state?.shear?.stirrups || []);
-  const rows = lines.map((l) => [
-    esc(l.id),
-    esc(l.kindLabel),
-    l.dia === null ? DASH : `Ø${fmtNumber(l.dia, 0)}`,
-    fmtNumber(l.spacing, 0),
-    l.legs === null ? DASH : fmtNumber(l.legs, 0),
-    fmtNumber(l.asw_s, 4),
-    fmtNumber(l.fywd, 1),
-    l.counted ? fmtForceKN(l.V_Rd_s) : `${fmtForceKN(l.V_Rd_s)} (not counted)`,
-    esc(l.statusText),
-  ]);
+  // SAMME kolonner og tallformat som skjermens tabell (`SHEAR_ROW_COLUMNS`).
+  const rows = lines.map((l) => shearRowCells(l).map((c) => esc(c)));
+  const numCols = SHEAR_ROW_COLUMNS.map((c, i) => (c.num ? i : -1)).filter((i) => i >= 0);
   const detailing = shearDetailingRows(s).map((c) => [
     `${esc(c.label)} [${esc(c.unit)}]`,
     `${fmtNumber(c.left, c.decimals)} / ${fmtNumber(c.right, c.decimals)} — ${esc(checkTextV6(c.ok))}`,
   ]);
   return `<h4>Stirrup rows</h4>` +
-    table(['Row', 'Type', 'Ø', 'c/c [mm]', 'Legs', 'A_sw/s [mm²/mm]', 'f_ywd [MPa]', 'V_Rd,s,i [kN]', 'In V_Rd,s'],
-      rows, { num: [3, 4, 5, 6, 7] }) +
+    table(SHEAR_ROW_COLUMNS.map((c) => c.label), rows, { num: numCols }) +
     kvTable(detailing) +
     `<p class="note">V_Rd,s = Σ A_sw,i/s_i · z · f_ywd,i · cot θ over the rows counted. A row with ` +
     `s > s_l,max = 0.75·d (EC2 9.2.2(6)) is left out while another row meets the limit; if none ` +
     `does, all are counted and the spacing check fails. s_t is the largest distance between ` +
-    `neighbouring legs in the densest series of links (EC2 9.2.2(8)).</p>`;
+    `neighbouring legs in the densest series of links (EC2 9.2.2(8)); rows at a larger c/c ` +
+    `are not counted.</p>`;
 }
 
 /**

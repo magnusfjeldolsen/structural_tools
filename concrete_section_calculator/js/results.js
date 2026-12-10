@@ -338,6 +338,14 @@ export const ENGINE_CODES = Object.freeze([
   'stirrup_row_ignored_spacing',
   'stirrup_spacing_exceeded',
   'stirrup_transverse_spacing_exceeded',
+  // Motorens egne sperrer for en bøylerad den ikke kan regne med (review av #102):
+  // raden telles ikke, eller s_t kan ikke kontrolleres. Motorens `message` har tallene.
+  'stirrup_row_invalid',
+  'stirrup_row_spacing_invalid',
+  'stirrup_row_no_fywk',
+  'stirrup_row_leg_y_mismatch',
+  'stirrup_no_outer_row',
+  'stirrup_link_share_low',
 ]);
 
 /** Kodene `section.js` sin `validate()` kan produsere. Samme tabell, ett oppslag. */
@@ -769,6 +777,25 @@ export const CODE_MESSAGES = Object.freeze({
     'The largest transverse distance between neighbouring stirrup legs exceeds s_t,max = ' +
     'min(0.75·d, 600 mm) (EC2 9.2.2(8)). Add inner stirrups or links. Rows with a larger c/c ' +
     'than the densest row are not in every series of links and do not close the gap.',
+  stirrup_row_invalid:
+    'A stirrup row has a diameter or a number of legs that is not positive. The row is NOT ' +
+    'counted as shear reinforcement. The technical detail names the row.',
+  stirrup_row_spacing_invalid:
+    'A stirrup row has a spacing that is not positive. The row is NOT counted as shear ' +
+    'reinforcement. The technical detail names the row.',
+  stirrup_row_no_fywk:
+    'A stirrup row has no positive yield strength f_ywk. The row is NOT counted as shear ' +
+    'reinforcement. The technical detail names the row.',
+  stirrup_row_leg_y_mismatch:
+    'A stirrup row gives a different number of leg positions than it has legs. The positions ' +
+    'are ignored, so the transverse leg spacing s_t (EC2 9.2.2(8)) cannot be checked.',
+  stirrup_no_outer_row:
+    'No stirrup row is a closed outer stirrup. Its legs mark the web faces, so the transverse ' +
+    'leg spacing s_t (EC2 9.2.2(8)) cannot be checked.',
+  stirrup_link_share_low:
+    'Closed stirrups (outer and inner rows) carry less than β3·V_Ed (EC2 9.2.2(4), β3 = 0.5 ' +
+    'recommended). At least this share of the shear reinforcement must be links enclosing the ' +
+    'tension reinforcement; single-leg links do not count towards it.',
 
   /* --- kjøretid og dokument --- */
   runtime_load_failed:
@@ -1013,7 +1040,8 @@ export const CHECK_LABELS = Object.freeze({
   shear_ok: 'Shear capacity V_Ed ≤ V_Rd, all combinations (EC2 6.2)',
   asw_min_ok: 'Minimum shear reinforcement A_sw/s ≥ A_sw/s,min (EC2 9.2.2(5))',
   stirrup_spacing_ok: 'Stirrup spacing s ≤ s_l,max (EC2 9.2.2(6))',
-  stirrup_transverse_spacing_ok: 'Transverse leg spacing s_t ≤ s_t,max (EC2 9.2.2(8))',
+  stirrup_transverse_spacing_ok:
+    'Transverse leg spacing s_t ≤ s_t,max (EC2 9.2.2(8); rows at a larger c/c are not counted)',
   sls_ok: 'Serviceability (EC2 7.2/7.3) — not available for a custom section',
   all_ok: 'Overall assessment',
 });
@@ -1488,6 +1516,49 @@ export function shearRowLines(sh, stirrups = []) {
   });
 }
 
+/**
+ * Kolonnene i bøyleradtabellen — ÉN definisjon for skjermen og papiret.
+ *
+ * Før hadde skjermen «Ø16 c/c 150 · 2 legs» i én celle, A_sw/s med tre desimaler,
+ * f_ywd uten desimal og statusen bare når raden IKKE telles, mens rapporten hadde
+ * egne kolonner, fire desimaler, f_ywd med én desimal og «(not counted)» to steder.
+ * Samme rad ga altså «435» på skjermen og «434.8» på papiret. Nå bygger begge
+ * tabellene av `SHEAR_ROW_COLUMNS` og `shearRowCells`, og kan ikke gli fra hverandre.
+ *
+ * `label` er ren tekst (rapporten), `html` er overskriften med senket skrift
+ * (skjermen). `num` sier at kolonnen er et tall og høyrestilles.
+ */
+export const SHEAR_ROW_COLUMNS = Object.freeze([
+  { key: 'id', label: 'Row', html: 'Row', num: false },
+  { key: 'kind', label: 'Type', html: 'Type', num: false },
+  { key: 'dia', label: 'Ø', html: 'Ø', num: false },
+  { key: 'spacing', label: 'c/c [mm]', html: 'c/c [mm]', num: true },
+  { key: 'legs', label: 'Legs', html: 'Legs', num: true },
+  { key: 'asw_s', label: 'A_sw/s [mm²/mm]', html: 'A<sub>sw</sub>/s [mm²/mm]', num: true },
+  { key: 'fywd', label: 'f_ywd [MPa]', html: 'f<sub>ywd</sub> [MPa]', num: true },
+  { key: 'V_Rd_s', label: 'V_Rd,s,i [kN]', html: 'V<sub>Rd,s,i</sub> [kN]', num: true },
+  { key: 'status', label: 'In V_Rd,s', html: 'In V<sub>Rd,s</sub>', num: false },
+]);
+
+/**
+ * Cellene til én linje fra `shearRowLines`, i `SHEAR_ROW_COLUMNS`-rekkefølge, som REN
+ * TEKST (kalleren escaper). Statusen står alltid — også «counted» — så en leser ser at
+ * raden er vurdert, ikke bare at den mangler en merknad.
+ */
+export function shearRowCells(l) {
+  return [
+    l.id,
+    l.kindLabel,
+    l.dia === null ? DASH : `Ø${fmtNumber(l.dia, 0)}`,
+    fmtNumber(l.spacing, 0),
+    l.legs === null ? DASH : fmtNumber(l.legs, 0),
+    fmtNumber(l.asw_s, 3),
+    fmtNumber(l.fywd, 1),
+    fmtForceKN(l.V_Rd_s),
+    l.statusText,
+  ];
+}
+
 /** Har radene ULIK f_ywd? Da er minimumskontrollen kraftekvivalent og skal vises slik. */
 export function shearMixedFywk(sh) {
   if (!shearRowsMode(sh)) return false;
@@ -1512,7 +1583,11 @@ export function shearDetailingRows(sh) {
   const st = toNum(sh.st_actual);
   const stMax = toNum(sh.st_max);
   out.push({
-    key: 'st', label: 's_t, largest leg spacing ≤ s_t,max', left: st, right: stMax, unit: 'mm',
+    // Motoren måler s_t i den TETTESTE bøyleserien (`_stirrup_st_actual`): beina til
+    // rader med større c/c står ikke i hvert snitt og tetter ikke gapet. Uten merknaden
+    // ser det ut som en binder c300 «burde» ha hjulpet på s_t for en ytre bøyle c150.
+    key: 'st', label: 's_t, largest leg spacing ≤ s_t,max (rows at a larger c/c are not counted)',
+    left: st, right: stMax, unit: 'mm',
     decimals: 0, ok: cmp(st, stMax, true),
   });
   if (shearMixedFywk(sh)) {
