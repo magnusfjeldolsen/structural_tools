@@ -150,6 +150,65 @@ mellom tapene i flere spennlag.
 **Fasit:** `docs/prestress-hand-calc.py`, skrevet før motoren. Motoren treffer den til
 avrunding på 32-kanten og innen 0,51 % på ekte sirkler (σ), se `tests/python/test_prestress.py`.
 
+### 1.3 Jerngrupper i samme rad og flere bøylerader (v6, sak #102)
+
+Spec: `global-devspecs/concrete_section_calculator-v6-bar-groups-and-stirrup-rows.md`.
+
+**Jerngrupper i samme rad.** Et lag kan dele rad med et annet (`row_with`): `Ø16` og `Ø12`
+med samme overdekning får hver sin `dc = cover + Ø_bøyle + Ø/2` og dermed hver sin `d`
+(hvert jern er et punkt i bøyeberegningen). Uten c/c flettes alle jernene i raden
+automatisk og symmetrisk (hjørnene til største Ø); med c/c (`5Ø16 c200`) ligger gruppen på
+sitt eget rutenett, eventuelt forskjøvet (`o100`). Fri avstand kontrolleres mellom ALLE
+nabojern i raden. SLS-`s` for en delt rad er største nabogap i den sammenslåtte raden.
+
+**Flere bøylerader.** Hver rad har type `outer` (lukket, langs omkretsen — nøyaktig én),
+`inner` (lukket, partall bein) eller `link` (enkeltbinder). Regelsettet motoren og skjemaet
+deler (`engine._stirrup_rows`/`_stirrup_st_actual`, `section.js:stirrupRowsCounted`/
+`stirrupStActual`, låst av `tests/fixtures/v6-st-cases.json` på begge sider):
+
+| regel | slik regnes den |
+|---|---|
+| **V_Rd,s** (6.8) | `Σ_i (A_sw,i/s_i)·z·f_ywd,i·cot θ` over de TELLENDE radene, hver med sin `f_ywk`. Én rad gir samme tall som før v6. |
+| **tellende rad** | `Ø > 0`, `bein > 0`, `s > 0`, positiv `f_ywk`, og `s ≤ s_l,max`. En rad over `s_l,max` holdes utenfor (`stirrup_row_ignored_spacing`) så lenge en annen bærer; oppfyller ingen rad kravet, telles alle og kontrollen feiler. Ugyldige rader får hver sin advarsel. |
+| **s_l,max** (9.2.2(6)) | `0,75·d`. `stirrup_spacing_ok` gjelder de tellende radene. |
+| **s_t,max** (9.2.2(8)) | `min(0,75·d, 600)` mot største gap mellom nabobein i den TETTESTE serien (tellende rader med minst c/c), alltid målt mellom stegets sider (den ytre radens ytterste bein). En rad med større c/c står ikke i hver serie og tetter ikke gapet. |
+| **ρ_w,min** (9.2.2(5)) | Kraftekvivalent: `Σ A_sw,i/s_i·f_ywk,i ≥ 0,08·√f_ck·b_w`. `asw_s_min` med laveste `f_ywk`, og `asw_s_equiv = Σ(A_sw/s·f_ywk)/f_ywk,min` ved siden av — de to er sammenliknbare. |
+| **β3** (9.2.2(4)) | Lukkede rader skal bære minst β3 = 0,5 (anbefalt verdi) av den nødvendige skjærarmeringen: `V_Rd,s,lukket ≥ 0,5·V_Ed` når `V_Ed > V_Rd,c` og det finnes tellende bindere (`stirrup_link_share_ok`). |
+
+**Beinplassering** (`rebar.js:stirrupLegPositions`): ytre bein i `±(b/2 − c_side − Ø/2)`;
+automatiske bein jevnt mellom, tildelt symmetrisk — lukkede bøyler som nabopar utenfra og
+inn, vekselvis venstre/høyre (to indre → venstre og høyre bøyle; én → `±x`), bindere og odde
+bein i midten. Inner-/link-bein snappes til nærmeste ledige jern i den laveste jernraden
+(speilpar begge eller ingen). `leg_y` overstyrer for sin rad.
+
+**«Calculate as wide beam»** (plate → bjelke, `store.convertSlabToWideBeam`): `b = 1000`,
+hvert `Ø c/c s`-lag blir `round(1000/s)` jern (arealet bevart opp til avrundingen; c150 gir
+7 jern, +5 %). Et lag alene i sin rad beholder c/c når rutenettet får plass innenfor
+bøylen, ellers automatisk; lag i delt rad flettes automatisk. Én ytre bøyle med c/c fra
+`s_l,max` (rundet ned til 25, maks 200). Indre bøyler legges ikke til — `s_t`-advarselen sier
+fra. En parkert bjelke erstattes bare når brukeren bekrefter det.
+
+**Eksempler** (`examples/`, håndregning `docs/bar-groups-hand-calc.py`, motor innen 0,5 %):
+
+| eksempel | M_Rd [kNm] | V_Rd [kN] | s_t / s_t,max [mm] | merknad |
+|---|---|---|---|---|
+| 1 bred bjelke 1000 × 350, Ø16+Ø12 i én rad, ytre + 2 indre | 183,0 | 274,4 | 200 / 223 | alle kontroller oppfylt |
+| 2 bjelke 400 × 600, 3Ø25+2Ø16 flettet, ytre + binder | 504,9 | 252,5 | 320 / 398 | lukket V_Rd,s 217,7 ≥ 0,5·200 |
+| 3 som 2, ytre Ø12 (500) + indre Ø8 c250 (400) | 502,7 | 379,0 | 318 / 397 | `asw_s_equiv` 2,287 ≥ 0,438 |
+| 4 referanse, én ytre rad Ø12 c200, gammel form | 131,4 | 130,6 | (918 / 221) | motoren regner som før v6; skjemaet varsler s_t |
+
+**Ikke med:**
+- Beinets sideveis avstand fra jernsenteret (bøylen ligger an mot jernet, ikke i senter)
+  er ikke med i `leg_y` — beinet står i jernets `y`.
+- Slab: ingen bøyler; delte striperader har ingen posisjoner i payloaden, så SLS-`s` er
+  `s/2` (lik c/c, antatt perfekt forskjøvet), minste c/c (to ulike, eksakt) eller grenser
+  (tre eller flere; ved terskelen tas den største `s_r,max`).
+- Fritt tverrsnitt: bøyleradene regnes, men `leg_y` sendes ikke, og `s_t` kontrolleres ikke.
+- **Stålets fastning:** `structuralcodes` sin `elasticplastic` går til `(ε_ud, f_tk/γ_s)`,
+  dvs. stigningen er `(f_tk − f_yk)/γ_s` over `ε_ud − ε_yd`. EC2 fig. 3.8 (kurve A) har
+  `k·f_yk/γ_s` ved `ε_uk`; avkuttet ved `ε_ud` gir det en litt lavere spenning. Forskjellen
+  på M_Rd er ≈ +0,2 % for eksemplene over (håndregningen bruker samme lov som motoren).
+
 ---
 
 ## 2. Kjøre lokalt

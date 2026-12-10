@@ -10,6 +10,29 @@ Motoren er fib `structuralcodes` 0.7.2 under Pyodide, med `marin`-integratoren.
 
 ---
 
+## FERDIG — v6: jerngrupper i samme rad og flere bøylerader (sak #102)
+
+Plan: `global-devspecs/concrete_section_calculator-v6-bar-groups-and-stirrup-rows.md`.
+Brukerbeskrivelse og regelsett: README §1.3.
+
+| hva | binding |
+|---|---|
+| Lag som deler rad (`row_with`), c/c og offset per gruppe, automatisk fletting | Hvert jern er et punkt: ulik Ø gir ulik `d` uten modellendring. Gamle tilstander gir bit-identisk payload (`tests/v6-legacy.test.mjs`). |
+| Bøylerader `outer`/`inner`/`link`, V_Rd,s rad for rad med egen `f_ywk` | Én regel for tellende rader, s_l,max, s_t, ρ_w,min og β3 (9.2.2(4)) i motor og skjema — felles fasit `tests/fixtures/v6-st-cases.json`. |
+| Symmetrisk beinplassering, snapping til laveste jernrad | `stirrupLegPositions` er eneste kilde for figur, payload og s_t. |
+| «Calculate as wide beam» | `round(1000/s)` jern per lag, c/c bare når det får plass, bøyle-c/c fra s_l,max; ingen valideringsfeil for c100–c200 og h 200–300. |
+
+**Åpne punkter etter v6:**
+- Beinets sideveis avstand fra jernsenteret (bøylen ligger an mot jernet) er ikke med i
+  `leg_y`; s_t blir noen mm for liten.
+- Fritt tverrsnitt: `s_t` kontrolleres ikke (beina har ingen meningsfull plassering i et
+  T- eller hulsnitt uten en stegmodell).
+- Slab med tre eller flere striper i én rad har bare grenser for SLS-`s`.
+- `elasticplastic` i `structuralcodes` går til `(ε_ud, f_tk/γ_s)`; mot EC2 fig. 3.8 gir
+  det ≈ +0,2 % på M_Rd. Akseptert, dokumentert i README.
+
+---
+
 ## FERDIG — endringsrunde 4 (`fe1030c` motor og modell, `f9586b9` grensesnitt)
 
 Plan: `global-devspecs/concrete_section_calculator-v4-sign-and-shear.md`.
