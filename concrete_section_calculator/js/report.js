@@ -110,6 +110,8 @@ import {
   shearGoverningModeLabel,
   prestressStageRows,
   prestressLossRows,
+  shearMixedFywk,
+  crackSpacingNote,
 } from './results.js';
 
 /**
@@ -797,7 +799,12 @@ function shearSection(result, state = {}) {
     ['d [mm]', fmtLength(s.d, 1)],
     ['b_w [mm]', fmtLength(s.bw, 0)],
     ['z = z_factor·d [mm]', fmtLength(s.z, 1)],
-    ['A_sw/s [mm²/mm]', s.asw_s === null || s.asw_s === undefined ? DASH : fmtNumber(s.asw_s, 4)],
+    // Blandet f_ywk: den omregnede summen (`asw_s_equiv`) er den som kan sammenliknes
+    // med minimumet; den rå summen merkes — samme valg som skjermen.
+    ...(shearMixedFywk(s) && s.asw_s_equiv !== null && s.asw_s_equiv !== undefined
+      ? [['Σ A_sw/s [mm²/mm] (mixed f_ywk, not comparable)', fmtNumber(s.asw_s, 4)],
+        ['A_sw/s,equiv in lowest f_ywk [mm²/mm]', fmtNumber(s.asw_s_equiv, 4)]]
+      : [['A_sw/s [mm²/mm]', s.asw_s === null || s.asw_s === undefined ? DASH : fmtNumber(s.asw_s, 4)]]),
     [
       'A_sw/s,min [mm²/mm]',
       s.asw_s_min === null || s.asw_s_min === undefined ? DASH : fmtNumber(s.asw_s_min, 4),
@@ -840,8 +847,9 @@ function shearRowsTable(s, state) {
     `<p class="note">V_Rd,s = Σ A_sw,i/s_i · z · f_ywd,i · cot θ over the rows counted. A row with ` +
     `s > s_l,max = 0.75·d (EC2 9.2.2(6)) is left out while another row meets the limit; if none ` +
     `does, all are counted and the spacing check fails. s_t is the largest distance between ` +
-    `neighbouring legs in the densest series of links (EC2 9.2.2(8)); rows at a larger c/c ` +
-    `are not counted.</p>`;
+    `neighbouring legs in the densest series of links (the rows with the smallest c/c that are ` +
+    `counted), always including the outer stirrup's two legs at the web faces (EC2 9.2.2(8)); ` +
+    `rows at a larger c/c are not counted.</p>`;
 }
 
 /**
@@ -1333,7 +1341,7 @@ function slsRowSection(row) {
       ['k1 (bond) / k2 / k3 / k4 — EC2 7.3.4', `${fmtNumber(c.k1, 3)} / ${fmtNumber(c.k2, 3)} / ${fmtNumber(c.k3, 3)} / ${fmtNumber(c.k4, 3)}`],
       ['c — cover to the outermost bar surface [mm]', fmtLength(c.c, 2)],
       ['φ_eq = Σn·φ²/Σn·φ — EC2 lign. 7.12 [mm]', fmtLength(c.phi_eq, 2)],
-      ['Bar spacing s [mm]', fmtLength(c.bar_spacing, 1)],
+      ['Bar spacing s [mm]', fmtLength(c.bar_spacing, 1) + (crackSpacingNote(c) ? ` — ${esc(crackSpacingNote(c))}` : '')],
       ['Spacing threshold 5(c+φ/2) [mm]', fmtLength(c.spacing_threshold, 1)],
       [
         's_r,max [mm] — EC2 lign. 7.11',

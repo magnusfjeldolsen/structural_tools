@@ -101,6 +101,7 @@ import {
   RESULT_VIEW_ENVELOPE,
   prestressStageRows, prestressLossRows,
   shearRowsMode, shearRowLines, shearDetailingRows, stirrupKindLabel, SHEAR_ROW_COLUMNS, shearRowCells,
+  shearMixedFywk, crackSpacingNote,
 } from './results.js';
 
 /* ================================================================== *
@@ -997,7 +998,9 @@ export const EXAMPLE_FILES = Object.freeze([
   { file: 'ex1-wide-beam-two-groups.json', title: `Wide beam 1000 × 350 — Ø16 + Ø12 in one row, outer + 2 inner stirrups${EXAMPLE_DEVIATION}` },
   { file: 'ex2-beam-interleaved-and-link.json', title: `Beam 400 × 600 — Ø25 + Ø16 interleaved, stirrup + link${EXAMPLE_DEVIATION}` },
   { file: 'ex3-mixed-fywk.json', title: `Beam 400 × 600 — two stirrup rows with different f_ywk${EXAMPLE_DEVIATION}` },
-  { file: 'ex4-reference-single-group.json', title: `Wide beam 1000 × 350 — reference: one bar group, one stirrup${EXAMPLE_DEVIATION}` },
+  // Ex4 bærer MED VILJE én advarsel: én 2-bens bøyle over 1000 mm overskrider s_t,max
+  // (EC2 9.2.2(8)). Tittelen sier det, så ingen tror referansen er et ferdig snitt.
+  { file: 'ex4-reference-single-group.json', title: `Wide beam 1000 × 350 — reference: one bar group, one 2-leg stirrup (exceeds s_t,max)${EXAMPLE_DEVIATION}` },
 ]);
 
 /**
@@ -1141,7 +1144,12 @@ export function shearPanel(result, stirrups = []) {
     ['d (shear)', fmtLength(sh.d, 1), 'mm'],
     ['z = z<sub>factor</sub>·d', fmtLength(sh.z, 1), 'mm'],
     ['A<sub>sl</sub>', fmtArea(sh.Asl), 'mm²'],
-    ['A<sub>sw</sub>/s', asw(sh.asw_s), 'mm²/mm'],
+    // Blandet f_ywk: rå sum mot minimum er epler mot pærer. Da står den omregnede
+    // summen (`asw_s_equiv`, i laveste f_ywk) rett over minimumet, og den rå er merket.
+    ...(shearMixedFywk(sh) && sh.asw_s_equiv !== null && sh.asw_s_equiv !== undefined
+      ? [['Σ A<sub>sw</sub>/s <span class="text-slate-500">(mixed f<sub>ywk</sub>, not comparable)</span>', asw(sh.asw_s), 'mm²/mm'],
+        ['A<sub>sw</sub>/s,equiv <span class="text-slate-500">(in lowest f<sub>ywk</sub>)</span>', asw(sh.asw_s_equiv), 'mm²/mm']]
+      : [['A<sub>sw</sub>/s', asw(sh.asw_s), 'mm²/mm']]),
     ['A<sub>sw</sub>/s,min', asw(sh.asw_s_min), 'mm²/mm'],
     ['A<sub>sw</sub>/s,required', asw(sh.asw_s_required), 'mm²/mm'],
     ['s<sub>l,max</sub>', fmtLength(sh.sl_max, 0), 'mm'],
@@ -1484,6 +1492,10 @@ function slsRowDerivation(row) {
         `${fmtStress(c.sigma_s, 2)} (${esc(c.sigma_s_layer)})`, 'MPa'],
       ['ε<sub>sm</sub>−ε<sub>cm</sub> — EC2 lign. 7.9', `<b>${fmtNumber(c.eps_sm_eps_cm, 6)}</b> — governing: <b>${esc(c.eps_governing)}</b>`, ''],
       ['s<sub>r,max</sub> [mm] — EC2 lign. 7.11', `<b>${fmtLength(c.sr_max, 2)}</b> — governing: <b>${esc(c.sr_max_branch)}</b>`, ''],
+      // Delt platerad: hvilken jernavstand s grenen bygger på (antakelsen om fletting).
+      ...(crackSpacingNote(c)
+        ? [['s (bar spacing)', `${fmtLength(c.bar_spacing, 1)} <span class="text-slate-400">— ${esc(crackSpacingNote(c))}</span>`, 'mm']]
+        : []),
       ['w<sub>k</sub> — EC2 lign. 7.8', fmtNumber(c.w_k, 4), 'mm'],
       [
         'w<sub>max</sub>',
@@ -3405,6 +3417,16 @@ export function createUI(deps) {
   let stirrupEditInFlight = false;
   /** Hva «Calculate as wide beam» gjorde (`wideBeamSummary`); står til den lukkes. */
   let conversionNote = '';
+  /** Venter på svar om en parkert bjelke skal erstattes (inline, se `renderStirrups`). */
+  let confirmWideBeam = false;
+
+  function convertToWideBeam(overwrite) {
+    confirmWideBeam = false;
+    const res = store.convertSlabToWideBeam({ overwriteParkedBeam: overwrite });
+    conversionNote = res && res.converted ? wideBeamSummary(res) : '';
+    invalidate();
+    render();
+  }
 
   function renderStirrups() {
     const host = $('#stirrups');
@@ -3416,6 +3438,8 @@ export function createUI(deps) {
     // felle for den neste som skulle bruke den.
     const list = s.shear?.stirrups || [];
     const isSlab = s.sectionType === 'slab';
+    // Spørsmålet om å erstatte bjelka hører til plata; bytter brukeren type, er det borte.
+    if (!isSlab) confirmWideBeam = false;
 
     if (!list.length) {
       // Tom liste er IKKE et hull i skjemaet: den er signalet til motoren om å
@@ -3432,9 +3456,17 @@ export function createUI(deps) {
           `reinforcement in slabs thinner than 200 mm. The shear capacity reported is V<sub>Rd,c</sub> ` +
           `to EC2 6.2.2 — the concrete alone, per metre of slab width.` +
           `<div class="mt-2 flex flex-wrap items-center gap-2">` +
-          `<button type="button" id="slab-to-beam" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-xs text-slate-200" ` +
-          `title="Switch to a 1000 mm wide beam with the same bars (count = 1000/c/c, same positions) and an outer stirrup">Calculate as wide beam</button>` +
-          `<span class="text-[11px]">Need stirrups? A 1000 mm wide beam with the same bars and positions, plus an outer stirrup. The slab is kept and comes back when you switch to Slab.</span>` +
+          (confirmWideBeam
+            // INLINE spørsmål, ikke `confirm()`: en nettleserdialog blokkerer siden og
+            // kan ikke styles eller testes. Det spørres bare når en bjelke er parkert.
+            ? `<span class="text-[12px] text-amber-200">You already have a beam from before you switched to Slab. Replace it with the wide beam?</span>` +
+              `<button type="button" id="slab-to-beam-replace" class="px-2.5 py-1.5 rounded bg-amber-700 hover:bg-amber-600 border border-amber-600 text-xs text-white">Replace beam</button>` +
+              `<button type="button" id="slab-to-beam-cancel" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-xs text-slate-200">Keep it</button>`
+            : `<button type="button" id="slab-to-beam" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-xs text-slate-200" ` +
+              `title="Each Ø c/c layer becomes round(1000/c/c) bars in a 1000 mm wide beam, and an outer stirrup is added">Calculate as wide beam</button>` +
+              `<span class="text-[11px]">Need stirrups? Converts to a 1000 mm wide beam: each Ø c/c layer becomes round(1000 / c/c) bars ` +
+              `(the area changes by the rounding), shared rows are interleaved automatically, and one outer stirrup is added — ` +
+              `inner stirrups may be needed for s<sub>t</sub>. The slab is kept and comes back when you switch to Slab.</span>`) +
           `</div></div>`
         : `<div class="px-3 py-3 text-[12px] text-slate-500">No stirrups. The shear capacity is then ` +
           `V<sub>Rd</sub> = V<sub>Rd,c</sub> — the concrete alone (EC2 6.2.1(4)), which is what a slab ` +
@@ -3442,19 +3474,16 @@ export function createUI(deps) {
       const toBeam = host.querySelector('#slab-to-beam');
       if (toBeam) {
         toBeam.onclick = () => {
-          let res = store.convertSlabToWideBeam();
           // En parkert bjelke (fra før brukeren byttet til Slab) erstattes bare etter
           // spørsmål — storen nekter ellers, så den ikke forsvinner i det stille.
-          if (res && res.converted === false && res.reason === 'parked_beam_exists') {
-            if (!window.confirm('You already have a beam from before you switched to Slab. '
-              + 'Replace it with a 1000 mm wide beam made from this slab? (The slab is kept.)')) return;
-            res = store.convertSlabToWideBeam({ overwriteParkedBeam: true });
-          }
-          conversionNote = res && res.converted ? wideBeamSummary(res) : '';
-          invalidate();
-          render();
+          if (store.hasParkedBeam()) { confirmWideBeam = true; render(); return; }
+          convertToWideBeam(false);
         };
       }
+      const replace = host.querySelector('#slab-to-beam-replace');
+      if (replace) replace.onclick = () => convertToWideBeam(true);
+      const keep = host.querySelector('#slab-to-beam-cancel');
+      if (keep) keep.onclick = () => { confirmWideBeam = false; render(); };
       return;
     }
 
