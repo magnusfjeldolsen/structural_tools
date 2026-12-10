@@ -39,12 +39,12 @@ import {
   ftkOf, isPrestressedLayer, notionalSize, prestressCreep, resolveCreep, selfWeightMoment, slsLimits,
 } from './materials.js';
 import {
-  activeComboTheta, barGeometry, sectionHeight, sectionPolygon, sectionWidth, shearWidth, thetaFor,
+  activeComboTheta, barGeometry, sectionHeight, sectionPolygon, sectionWidth, shearWidth,
+  stirrupPayloadRows, thetaFor,
 } from './section.js';
 import { polygonProps } from './polygon.js';
 import {
-  barPlacementOpts, barPositions, equivalentStrip, isSimpleStirrupSetup, layerArea, sharedRowId,
-  stirrupKind, stirrupLegPositions,
+  barPlacementOpts, barPositions, equivalentStrip, layerArea, sharedRowId,
 } from './rebar.js';
 
 /** kN → N. */
@@ -245,24 +245,13 @@ function shearSection(state) {
   // `stirrupLegPositions`, samme bein som figuren tegner) sendes bare når
   // oppsettet ikke er det enkle fra før v6 — ellers ville hver gamle payload
   // fått to nye nøkler, og fixturene ville ikke lenger vært bit-identiske.
-  // Motoren regner som før når feltene mangler.
-  const simple = isSimpleStirrupSetup(state);
-  const legs = simple ? [] : stirrupLegPositions(state, barGeometry(state));
+  // Motoren regner som før når feltene mangler. Radene bygges i `section.js`
+  // (`stirrupPayloadRows`), slik at `validate()` kontrollerer de samme tallene —
+  // og et fritt tverrsnitt sender `kind` uten `leg_y` (se der).
   return {
     strut_angle_deg: num(shear.strut_angle_deg),
     z_factor: num(shear.z_factor),
-    stirrups: (shear.stirrups || []).map((st, i) => ({
-      id: st.id,
-      dia: num(st.dia),
-      spacing: num(st.spacing),
-      legs: num(st.legs),
-      fywk: num(st.fywk),
-      alpha: num(st.alpha),
-      ...(simple ? {} : {
-        kind: stirrupKind(st, i),
-        leg_y: legs.filter((l) => l.row_index === i).map((l) => l.y).sort((a, b) => a - b),
-      }),
-    })),
+    stirrups: stirrupPayloadRows(state),
   };
 }
 

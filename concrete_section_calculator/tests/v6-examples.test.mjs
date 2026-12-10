@@ -95,7 +95,15 @@ const EXPECTED = {
  * Eksemplene skal være GYLDIGE snitt som appen regner: ingen feil og ingen advarsler
  * fra `validate()`. (Med h = 300 og c200 som spec §7 først sa, var s_l,max ≈ 186 mm
  * < 200 og appen nektet å regne — derfor h = 350, og Ø12 i eksempel 4 for ρ_w,min.)
+ *
+ * UNNTAK, med vilje: eksempel 4 er referansen for det enkle oppsettet (én ytre rad med
+ * to bein over b = 1000) og bærer NØYAKTIG én advarsel, s_t = 918 > s_t,max = 221 mm
+ * (EC2 9.2.2(8)). Den kom med gjennomgangsrunden (`legs >= 2`); motorens svar er
+ * uendret, og det er nettopp derfor eksempel 1 trenger de indre bøylene.
  */
+const EXPECTED_ISSUES = {
+  'ex4-reference-single-group': ['warning:stirrup_legs_spacing_exceeds_max'],
+};
 
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
@@ -106,9 +114,9 @@ for (const name of Object.keys(EXAMPLES)) {
     assert.deepEqual(file.state, JSON.parse(JSON.stringify(fresh.state)));
   });
 
-  test(`${name}: laster, validerer uten feil eller advarsler, og gir en payload`, () => {
+  test(`${name}: laster, validerer uten feil (og uten advarsler utover de forventede), og gir en payload`, () => {
     const state = load(name);
-    assert.deepEqual(validate(state).map((m) => `${m.severity}:${m.code}`), []);
+    assert.deepEqual(validate(state).map((m) => `${m.severity}:${m.code}`), EXPECTED_ISSUES[name] || []);
     assert.doesNotThrow(() => buildPayload(state));
   });
 

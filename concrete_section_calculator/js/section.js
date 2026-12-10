@@ -338,6 +338,106 @@ function issue(code, severity, message, field) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Bøylerader slik motoren ser dem (v6, gjennomgangsrunden)
+ * ------------------------------------------------------------------ */
+
+/**
+ * `section.shear.stirrups` slik payloaden sender dem — ÉN kilde for `payload.js` og
+ * for `validate()`, slik at skjemaet kontrollerer nøyaktig de radene og beina motoren
+ * får.
+ *
+ * `kind`/`leg_y` bare utenfor det enkle oppsettet (v6 §2: gamle payloader er
+ * bit-identiske). For et FRITT TVERRSNITT sendes `kind`, men ikke `leg_y`: beina
+ * fordeles over det omskrevne rektangelets bredde, og i et T- eller hulsnitt er de
+ * posisjonene meningsløse (MÅLT: T-snitt med 300 mm steg og 1200 mm flens fikk ytre
+ * bein i ±559, og motoren meldte s_t-brudd i en flens uten bøyler). Uten `leg_y`
+ * kontrollerer motoren ikke s_t, som for et fritt tverrsnitt før v6.
+ */
+export function stirrupPayloadRows(state = {}) {
+  const shear = state.shear || {};
+  const simple = isSimpleStirrupSetup(state);
+  const custom = isCustomSection(state);
+  const legs = simple || custom ? [] : stirrupLegPositions(state, barGeometry(state));
+  return (shear.stirrups || []).map((st, i) => ({
+    id: st.id,
+    dia: num(st.dia),
+    spacing: num(st.spacing),
+    legs: num(st.legs),
+    fywk: num(st.fywk),
+    alpha: num(st.alpha),
+    ...(simple ? {} : { kind: stirrupKind(st, i) }),
+    ...(simple || custom ? {} : {
+      leg_y: legs.filter((l) => l.row_index === i).map((l) => l.y).sort((a, b) => a - b),
+    }),
+  }));
+}
+
+/**
+ * Hvilke rader motoren TELLER i `V_Rd,s` — samme regel som `engine._stirrup_rows`.
+ *
+ * - Brukbar: `Ø > 0`, `bein > 0`, `s > 0` og en positiv `f_ywk` (en rad uten `f_ywk`
+ *   arver den første radens som har en).
+ * - Telles: brukbar OG (`s ≤ s_l,max` ELLER ingen brukbar rad oppfyller `s_l,max`).
+ * - `leg_y` med et annet antall enn `legs` brukes ikke (`leg_y: null`).
+ *
+ * @param {Array<{id:string, kind?:string, dia:number, spacing:number, legs:number,
+ *   fywk:number, leg_y?:number[]}>} rows payloadens rader (`stirrupPayloadRows`)
+ * @param {number} slMax s_l,max [mm]
+ * @returns {Array<object>} radene med `kind`, `usable`, `sl_ok`, `counted`, `leg_y`
+ */
+export function stirrupRowsCounted(rows = [], slMax) {
+  const ok = (v) => Number.isFinite(v) && v > 0;
+  const fallback = rows.map((r) => r.fywk).find((f) => Number.isFinite(f));
+  const out = rows.map((r, i) => {
+    const fywk = Number.isFinite(r.fywk) ? r.fywk : fallback;
+    const legs = Number(r.legs);
+    const legY = Array.isArray(r.leg_y) && r.leg_y.length === Math.round(legs)
+      ? r.leg_y.map(Number) : null;
+    return {
+      id: r.id,
+      kind: (typeof r.kind === 'string' && r.kind) || (i === 0 ? 'outer' : 'inner'),
+      spacing: r.spacing,
+      usable: ok(r.dia) && ok(legs) && ok(r.spacing) && ok(fywk),
+      sl_ok: ok(r.spacing) && r.spacing <= slMax,
+      leg_y: legY,
+    };
+  });
+  const anySlOk = out.some((r) => r.usable && r.sl_ok);
+  out.forEach((r) => { r.counted = r.usable && (r.sl_ok || !anySlOk); });
+  return out;
+}
+
+/**
+ * Største tverravstand mellom nabobein i ÉN bøyleserie (EC2 9.2.2(8)) — samme regel
+ * som `engine._stirrup_st_actual`, låst av `tests/fixtures/v6-st-cases.json` på begge
+ * sider:
+ *
+ * 1. Bare de TETTESTE tellende radene (minst c/c; lik c/c slås sammen) står i hver
+ *    serie. En rad med større c/c, eller som ikke telles, tetter ikke gapet.
+ * 2. Spennet måles ALLTID mellom stegets sider — den ytre radens ytterste bein —
+ *    også når den ytre raden ikke selv er i den tetteste serien.
+ *
+ * @returns {{st_actual:number|null, reason:string|null}} `reason` er motorens kode
+ *   (`no_outer`, `outer_legs`, `no_counted`, `series_legs`) når tallet ikke kan måles
+ */
+export function stirrupStActual(rows = [], slMax) {
+  const counted = stirrupRowsCounted(rows, slMax);
+  const outer = counted.find((r) => r.kind === 'outer');
+  if (!outer) return { st_actual: null, reason: 'no_outer' };
+  if (!outer.leg_y || outer.leg_y.length < 2) return { st_actual: null, reason: 'outer_legs' };
+  const c = counted.filter((r) => r.counted);
+  if (!c.length) return { st_actual: null, reason: 'no_counted' };
+  const sMin = Math.min(...c.map((r) => r.spacing));
+  const series = c.filter((r) => r.spacing === sMin);
+  if (series.some((r) => !r.leg_y)) return { st_actual: null, reason: 'series_legs' };
+  const ys = [...new Set([Math.min(...outer.leg_y), Math.max(...outer.leg_y),
+    ...series.flatMap((r) => r.leg_y)])].sort((a, b) => a - b);
+  let gap = 0;
+  for (let k = 0; k + 1 < ys.length; k++) gap = Math.max(gap, ys[k + 1] - ys[k]);
+  return { st_actual: gap, reason: null };
+}
+
+/* ------------------------------------------------------------------ *
  * Rader (v6 §1.1) — hjelpere til `validate()`
  * ------------------------------------------------------------------ */
 
@@ -844,9 +944,13 @@ export function validate(state = {}) {
     // `d` er skjemaets estimat over (motorens skjær-`d` finnes først etter en kjøring);
     // for et feltmoment er det samme arealvektede dybde av strekklagene.
     const multiRow = stirrups.length > 1;
-    const slOk = (st) => num(st.spacing) > 0 && num(st.spacing) <= slMax;
-    const anyRowQualifies = multiRow
-      && stirrups.some((st) => num(st.spacing) > 0 && num(st.fywk) > 0 && slOk(st));
+    // Radene slik motoren får dem, og hvilke den TELLER (`stirrupRowsCounted`, samme
+    // regel som `engine._stirrup_rows`) — s_l,max, s_t og ρ_w,min under leser alle
+    // dette ene settet, slik at skjema og motor ikke kan være uenige om hvilke rader
+    // som er skjærarmering.
+    const payloadRows = stirrupPayloadRows(state);
+    const countedRows = stirrupRowsCounted(payloadRows, hasTensionDepth ? slMax : Infinity);
+    const anyRowQualifies = multiRow && countedRows.some((r) => r.usable && r.sl_ok);
 
     stirrups.forEach((st, i) => {
       // FØRST: en senteravstand som ikke er positiv er ikke et skjevt tall, det
@@ -895,11 +999,23 @@ export function validate(state = {}) {
           )
         );
       }
-      // Benavstand er bare et tema med mer enn to ben — med to ben ER benene
-      // de ytre, og det finnes ingen indre avstand å sjekke (§3.3).
-      // Gjelder det ENKLE oppsettet og det frie tverrsnittet (der beina ikke har
+      // f_ywk UTENFOR 400–600 MPa (EC2 3.2.2(3)): reglene i EC2 gjelder armering med
+      // f_yk i dette området. ADVARSEL, ikke sperre — motoren regner med tallet.
+      const fywk = num(st.fywk);
+      if (Number.isFinite(fywk) && (fywk < 400 || fywk > 600)) {
+        out.push(issue('stirrup_fywk_out_of_range', 'warning',
+          `Bøyle ${st.id || i + 1}: f_ywk = ${st.fywk} MPa ligger utenfor 400–600 MPa, `
+            + 'området EC2 3.2.2(3) gjelder for.',
+          `shear.stirrups.${i}.fywk`));
+      }
+      // Benavstand i det ENKLE oppsettet og det frie tverrsnittet (der beina ikke har
       // noen plassering å lese — `b_w` er stegbredden). Flere rader: se under.
-      if ((simple || custom) && hasTensionDepth && num(st.legs) > 2) {
+      //
+      // `>= 2`, ikke `> 2` (gjennomgangsrunden): med to ben ER avstanden mellom de to
+      // ytre benene tverravstanden, og den gjelder like mye (EC2 9.2.2(8)). MÅLT før:
+      // eksempel 4, b = 1000 med to ben i ±459, ga s_t = 918 mm mot s_t,max = 221 mm
+      // uten et ord. ADVARSEL, som før — motorens svar er uendret for én rad.
+      if ((simple || custom) && hasTensionDepth && num(st.legs) >= 2) {
         const legPitch =
           (bw - 2 * (num(state.cover_side) + num(st.dia) / 2)) / (num(st.legs) - 1);
         if (legPitch > stMax) {
@@ -923,14 +1039,16 @@ export function validate(state = {}) {
     // s_t FRA BEINA (v6 §1.2, EC2 9.2.2(8)): største avstand mellom nabobein,
     // samlet over alle rader, fra `stirrupLegPositions` — samme bein som figuren
     // tegner og payloaden sender som `leg_y`.
+    // Samme regel som motoren (`stirrupStActual`): den tetteste serien av tellende
+    // rader, målt mellom stegets sider. MÅLT før: skjemaet slo sammen ALLE beina, også
+    // fra rader med større c/c eller som var holdt utenfor V_Rd,s, og sa ingenting der
+    // motoren meldte brudd.
     if (!simple && !custom && hasTensionDepth) {
-      const ys = stirrupLegPositions(state, barGeometry(state)).map((l) => l.y)
-        .filter(Number.isFinite).sort((p, q) => p - q);
-      let gap = 0;
-      for (let k = 0; k + 1 < ys.length; k++) gap = Math.max(gap, ys[k + 1] - ys[k]);
-      if (gap > stMax) {
+      const { st_actual: gap } = stirrupStActual(payloadRows, slMax);
+      if (gap !== null && gap > stMax) {
         out.push(issue('stirrup_legs_spacing_exceeds_max', 'warning',
-          `Største avstand mellom nabobein (alle bøylerader samlet) er ${gap.toFixed(1)} mm og `
+          `Største avstand mellom nabobein i én bøyleserie (de tetteste radene som telles, `
+            + `målt mellom stegets sider) er ${gap.toFixed(1)} mm og `
             + `overskrider s_t,max = min(0,75·d, 600) = ${stMax.toFixed(1)} mm (EC2 9.2.2(8)).`,
           'shear.stirrups'));
       }
@@ -938,6 +1056,24 @@ export function validate(state = {}) {
 
     const fywks = stirrups.map((st) => num(st.fywk));
     const mixedFywk = new Set(fywks).size > 1;
+    // FLERE RADER: minstekravet over de TELLENDE radene, kraftekvivalent — samme sett
+    // og samme form som motoren. MÅLT før (eks. 1 med ytre Ø8 c200 + indre Ø10 c300):
+    // skjemaet talte med den indre raden som motoren holder utenfor (c300 > s_l,max) og
+    // sa «OK», motoren sa `asw_min_not_met`.
+    if (multiRow) {
+      const spacingBrokenMulti = stirrups.some((st) => !(num(st.spacing) > 0));
+      const fallback = fywks.find((f) => Number.isFinite(f));
+      const force = stirrups.reduce((sum, st, i) => (countedRows[i] && countedRows[i].counted
+        ? sum + aswPerSpacing(st) * (Number.isFinite(num(st.fywk)) ? num(st.fywk) : fallback)
+        : sum), 0);
+      const need = 0.08 * Math.sqrt(num((state.concrete || {}).fck)) * bw;
+      if (!spacingBrokenMulti && force < need) {
+        out.push(issue('asw_below_minimum', 'error',
+          `Σ A_sw/s · f_ywk = ${force.toFixed(1)} N/mm (bare radene som telles i V_Rd,s) er `
+            + `mindre enn minstekravet 0,08·√f_ck·b_w = ${need.toFixed(1)} N/mm etter EC2 9.2.2(5).`,
+          'shear.stirrups'));
+      }
+    }
     const rhoWMin = (0.08 * Math.sqrt(num((state.concrete || {}).fck))) / num(stirrups[0].fywk);
     const aswSMin = rhoWMin * bw;
     const aswS = totalAswPerSpacing(stirrups);
@@ -949,7 +1085,9 @@ export function validate(state = {}) {
     // BLANDET f_ywk (v6 §3.2): minstekravet kontrolleres KRAFTEKVIVALENT,
     // Σ A_sw,i/s_i · f_ywk,i ≥ 0,08·√f_ck·b_w — samme regel som motoren. Med én
     // f_ywk er det nøyaktig den gamle sammenlikningen, som står urørt under.
-    if (mixedFywk) {
+    if (multiRow) {
+      // Kontrollert over, over de tellende radene.
+    } else if (mixedFywk) {
       const force = stirrups.reduce((sum, st) => sum + aswPerSpacing(st) * num(st.fywk), 0);
       const need = 0.08 * Math.sqrt(num((state.concrete || {}).fck)) * bw;
       if (!spacingBroken && force < need) {
