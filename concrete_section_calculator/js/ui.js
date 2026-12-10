@@ -3850,6 +3850,14 @@ export function createUI(deps) {
   }
 
   function setupShorthand() {
+    // «? all shorthand» i hintlinja ER en knapp (sluttrunden): før var den bare tekst,
+    // og et klikk gjorde ingenting. Delegert på `document`, fordi hintlinja bygges med
+    // `innerHTML` ved hver opptegning.
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest?.('[data-sh-help]')) return;
+      $('#help')?.classList.remove('hidden');
+      $('#help-shorthand')?.scrollIntoView?.({ block: 'nearest' });
+    });
     const field = $('#sh-input');
     if (!field) return;
     field.addEventListener('input', () => {
@@ -5444,9 +5452,9 @@ export function createUI(deps) {
       // `?`-hjelpen, som bygges fra `SHORTHAND_HELP`.
       shHint.innerHTML = s.sectionType === 'slab'
         ? `<span class="font-mono text-slate-400">Ø12 c150 b</span> · <span class="font-mono text-slate-400">+ Ø10 c150 b</span> same row · ` +
-          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 12), 1)} mm 🔒 · <kbd>?</kbd> all shorthand`
+          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 12), 1)} mm 🔒 · <button type="button" data-sh-help class="underline decoration-dotted hover:text-sky-300" title="Show the whole shorthand"><kbd>?</kbd> all shorthand</button>`
         : `<span class="font-mono text-slate-400">4Ø16 b</span> · <span class="font-mono text-slate-400">+ 3Ø12 b</span> same row · ` +
-          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 20), 1)} mm 🔒 · <kbd>?</kbd> all shorthand`;
+          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 20), 1)} mm 🔒 · <button type="button" data-sh-help class="underline decoration-dotted hover:text-sky-300" title="Show the whole shorthand"><kbd>?</kbd> all shorthand</button>`;
     }
 
     const loadSum = $('#load-summary');
