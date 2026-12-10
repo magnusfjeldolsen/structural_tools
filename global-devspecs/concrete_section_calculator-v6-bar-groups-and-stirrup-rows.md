@@ -242,3 +242,40 @@ håndregningen i `tests/python/test_v6_examples_end_to_end.py`.
   for delt rad, rundtur lagring, **figur mot motor** (jernkoordinatene og bøylebeina i
   SVG-en er de samme tallene som payloaden bærer).
 - Eksemplene i §7 laster, regner og stemmer med håndregningen innen 0,5 %.
+
+## 9. Sluttrunden — endrede regler
+
+Reglene under erstatter det som står tidligere i spesifikasjonen der de er uenige. Gamle
+tilstander og payloader (uten v6-felt) gir fortsatt byte-lik payload, SVG og motorsvar.
+
+1. **c/c i en bjelke** (Beam/Custom). Et lag med c/c og uten antall — fra korthånden eller
+   lageditoren — blir `mode:'bars'` med `spacing` og `count = floor(W/s)+1` innenfor
+   bøylen (`rebar.js:barsFitAtSpacing`, samme grenser som `rowBarPositions`). Har en
+   TIDLIGERE gruppe i samme rad samme c/c, forskyves laget `s/2` og får antallet som
+   passer i det forskjøvne rutenettet (eks. 1: `Ø16 c200` → 5, `+ Ø12 c200` → 4).
+   Forhåndsvisningen: «→ 4 × Ø12 c/c 200 (fits 4 in 920 mm)». Et eksisterende
+   `mode:'spacing'`-lag i en bjelke regnes som før, men får advarselen
+   `spacing_layer_in_beam` med tall og «Convert to n bars». Plate er uendret.
+2. **Bøylebein.** Automatiske bein plasseres slik at to bein står minst
+   `legGap = (Ø_a+Ø_b)/2 + minste fri avstand` fra hverandre når det går (speilpar utenfra
+   og inn, begge eller ingen snappes). Advarsler: `stirrup_legs_too_close` (to bein for
+   tett, også manuelle `leg_y`) og `stirrup_leg_without_bar` (indre/binder-bein uten jern
+   innenfor `(Ø_jern+Ø_bein)/2 + 5 mm`). Det enkle oppsettet beholder den gamle snappingen.
+3. **Motor:** ved uenighet mellom `legs` og `len(leg_y)` teller A_sw `min(legs, len(leg_y))`
+   bein; advarselen sier det.
+4. **Plate → bred bjelke:** `ceil(1000/s)` jern (arealet går aldri ned; kvitteringen viser
+   økningen og forklarer bøylevalget). En urørt standardbjelke teller ikke som parkert.
+   Kvitteringen nullstilles ved lasting og typebytte. Avbryt-knappen heter «Keep the
+   earlier beam (cancel)».
+5. **Lasting:** et lastet dokument/eksempel nullstiller resultatet, og et motorsvar som
+   kommer tilbake etter at payloaden er endret, forkastes. Id-tellerne fortsetter fra det
+   lastede dokumentets høyeste id.
+6. **Rapport:** egen del «Warnings from the input checks» med `validate()`-advarslene, og
+   s_t-tall og 9.2.2(8)-linja også for én bøylerad.
+7. **s_t for én rad** (resultatlaget, motoren uendret): linja «Transverse leg spacing
+   s_t ≤ s_t,max (EC2 9.2.2(8))» fra `section.js:singleRowStCheck`; `Not OK` gjør den
+   samlede vurderingen `Not OK`, som i flerradstilfellet.
+8. **f_ywk:** > 600 MPa er en FEIL (`stirrup_fywk_too_high`); < 400 MPa en advarsel. Begge
+   siterer verdien. En ny rad arver ikke en f_ywk utenfor 400–600.
+9. **Typebytte:** Link → 1 bein; Inner → 2 med mindre det alt er et partall ≥ 2;
+   Outer → minst 2 (`rebar.js:legsForKind`). Uten ytre rad tegnes ingen omkretsbøyle.

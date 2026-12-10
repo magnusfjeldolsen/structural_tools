@@ -182,11 +182,42 @@ bein i midten. Inner-/link-bein snappes til nærmeste ledige jern i den laveste 
 (speilpar begge eller ingen). `leg_y` overstyrer for sin rad.
 
 **«Calculate as wide beam»** (plate → bjelke, `store.convertSlabToWideBeam`): `b = 1000`,
-hvert `Ø c/c s`-lag blir `round(1000/s)` jern (arealet bevart opp til avrundingen; c150 gir
-7 jern, +5 %). Et lag alene i sin rad beholder c/c når rutenettet får plass innenfor
+hvert `Ø c/c s`-lag blir `ceil(1000/s)` jern — rundet OPP, så arealet aldri går ned (c150
+gir 7 jern, +5 %; c300 gir 4, +20 %), og kvitteringen viser økningen. Et lag alene i sin rad beholder c/c når rutenettet får plass innenfor
 bøylen, ellers automatisk; lag i delt rad flettes automatisk. Én ytre bøyle med c/c fra
 `s_l,max` (rundet ned til 25, maks 200). Indre bøyler legges ikke til — `s_t`-advarselen sier
-fra. En parkert bjelke erstattes bare når brukeren bekrefter det.
+fra. Kvitteringen forklarer bøylevalget (c/c fra `s_l,max`, Ø fra standard eller
+`ρ_w,min`) og nullstilles ved lasting av fil/eksempel og ved typebytte. En parkert bjelke
+erstattes bare når brukeren bekrefter det («Keep the earlier beam (cancel)» avbryter); en
+urørt standardbjelke teller ikke som parkert.
+
+**c/c i en bjelke** (Beam/Custom): `Ø16 c200` uten antall i korthånden eller lageditoren
+blir `mode:'bars'` med `spacing` og så mange jern som får plass innenfor bøylen,
+`floor(W/s)+1` (`rebar.js:barsFitAtSpacing`, samme grenser som `rowBarPositions`). Deler
+laget rad med en tidligere gruppe med samme c/c, forskyves det `s/2` og får antallet som
+passer i det forskjøvne rutenettet (eksempel 1: `Ø16 c200` → 5, `+ Ø12 c200` → 4).
+Forhåndsvisningen sier «→ 4 × Ø12 c/c 200 (fits 4 in 920 mm)». Et eksisterende
+`mode:'spacing'`-lag i en bjelke regnes som før (per meter), men får advarselen
+`spacing_layer_in_beam` med tallene og knappen «Convert to n bars». Plate er uendret.
+
+**Bøylebein mot hverandre og mot jern.** De automatiske beina plasseres så to bein aldri
+står nærmere enn `(Ø_a+Ø_b)/2 + fri avstand` når det går (speilpar utenfra og inn). Går
+det ikke, eller står manuelle `leg_y` for tett, kommer `stirrup_legs_too_close`; et
+indre/binder-bein uten lengdejern innenfor `(Ø_jern+Ø_bein)/2 + 5 mm` gir
+`stirrup_leg_without_bar`. Er antall bein og `leg_y` uenige, teller motoren
+`min(bein, len(leg_y))` i A_sw. Ett enkelt oppsett (én rad uten `kind`/`leg_y`) bruker den
+gamle snappingen uendret.
+
+**f_ywk:** over 600 MPa er en FEIL (`stirrup_fywk_too_high`, usikker side); under 400 MPa
+en advarsel. En ny bøylerad arver ikke en f_ywk utenfor 400–600. **Typebytte** setter
+antall bein: Link → 1, Inner → 2 med mindre det alt er et partall ≥ 2, Outer → minst 2. Uten
+ytre rad tegnes ingen lukket omkretsbøyle.
+
+**s_t for én rad:** motoren sender `stirrup_transverse_spacing_ok` bare med `leg_y`. For
+ett enkelt oppsett legger resultatlaget til linja «Transverse leg spacing s_t ≤ s_t,max»
+fra de samme beina (`section.js:singleRowStCheck`), og en `Not OK` der gjør den samlede
+vurderingen `Not OK`, som i flerradstilfellet. Motorens svar er uendret. Rapporten har
+også en egen del «Warnings from the input checks».
 
 **Eksempler** (`examples/`, håndregning `docs/bar-groups-hand-calc.py`, motor innen 0,5 %):
 
@@ -195,7 +226,7 @@ fra. En parkert bjelke erstattes bare når brukeren bekrefter det.
 | 1 bred bjelke 1000 × 350, Ø16+Ø12 i én rad, ytre + 2 indre | 183,0 | 274,4 | 200 / 223 | alle kontroller oppfylt |
 | 2 bjelke 400 × 600, 3Ø25+2Ø16 flettet, ytre + binder | 504,9 | 252,5 | 320 / 398 | lukket V_Rd,s 217,7 ≥ 0,5·200 |
 | 3 som 2, ytre Ø12 (500) + indre Ø8 c250 (400) | 502,7 | 379,0 | 318 / 397 | `asw_s_equiv` 2,287 ≥ 0,438 |
-| 4 referanse, én ytre rad Ø12 c200, gammel form | 131,4 | 130,6 | (918 / 221) | motoren regner som før v6; skjemaet varsler s_t |
+| 4 referanse, én ytre rad Ø12 c200, gammel form | 131,4 | 130,6 | 918 / 221 | motoren regner som før v6; skjemaet varsler s_t, og resultat/rapport viser s_t Not OK |
 
 **Ikke med:**
 - Beinets sideveis avstand fra jernsenteret (bøylen ligger an mot jernet, ikke i senter)
