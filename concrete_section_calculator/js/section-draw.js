@@ -724,7 +724,12 @@ export function stirrupGeometry(state) {
   if (!list.length) return null;
   // Den YTRE raden (v6 §1.2) — uten `kind` er det rad 0, som før.
   const outerAt = outerStirrupIndex(state || {});
-  const stIndex = outerAt >= 0 ? outerAt : 0;
+  // Ingen ytre rad (alle har fått typen inner/link): da finnes det ingen lukket bøyle
+  // langs omkretsen, og figuren skal ikke tegne en (sluttrunden). `validate()` sier
+  // fra med `stirrup_no_outer`. En rad uten `kind` er alltid ytre, så gamle tilstander
+  // tegnes som før.
+  if (outerAt < 0) return null;
+  const stIndex = outerAt;
   const st = list[stIndex];
 
   const b = Math.max(1e-9, Number(sectionWidth(state || {})) || 0);

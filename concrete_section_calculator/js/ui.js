@@ -73,7 +73,7 @@ import { bindNumericInput, evaluate } from './numeric-input.js';
 import { aswPerSpacing, hasSlsCombo, layerArea, layerBarCount, layerDepth, recomputeAutoDc,
   stackedDc, suggestedDc, totalArea, totalAswPerSpacing,
   barPlacementOpts, barPositions, layerRows, layerSpan, minClearBetween, resolveRows, rowLinkProblem, sharedRowId,
-  stirrupCoverDia, stirrupKind, STIRRUP_KINDS, barsFitAtSpacing, spacingLayerToBars } from './rebar.js';
+  stirrupCoverDia, stirrupKind, STIRRUP_KINDS, barsFitAtSpacing, spacingLayerToBars, legsForKind } from './rebar.js';
 import { activeComboTheta, allowedAnalyses, axialForcesPresent, barGeometry, derived, minShearChord, sectionHeight, sectionPolygon, sectionWidth,
   thetaFor, validate } from './section.js';
 import { parseSectionDocument, polygonProps, rectanglePolygon, toSectionDocument } from './polygon.js';
@@ -3694,11 +3694,10 @@ export function createUI(deps) {
       el.onchange = () => {
         const id = el.dataset.skind;
         const st = (store.getState().shear?.stirrups || []).find((x) => x.id === id);
-        const patch = { kind: el.value };
-        // En binder med 2 bein er sjelden det som menes; en lukket bøyle med 1 bein
-        // finnes ikke. Antallet rettes til typens vanlige verdi når det ikke passer.
-        if (el.value === 'link' && Number(st?.legs) === 2) patch.legs = 1;
-        if (el.value !== 'link' && Number(st?.legs) < 2) patch.legs = 2;
+        // Antallet bein følger typen etter ÉN regel (`legsForKind`, sluttrunden): før ble
+        // 4 bein stående som «4 bindere», og 3 bein som en lukket indre bøyle med odde
+        // antall bein — en rad `validate()` straks avviste.
+        const patch = { kind: el.value, legs: legsForKind(el.value, st?.legs) };
         store.updateStirrup(id, patch);
         invalidate(); render();
       };

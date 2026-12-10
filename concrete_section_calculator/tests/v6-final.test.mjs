@@ -9,9 +9,10 @@ import { fileURLToPath } from 'node:url';
 
 import { buildPayload } from '../js/payload.js';
 import {
-  barPlacementOpts, barPositions, barsFitAtSpacing, layerArea, legGap, spacingLayerToBars,
+  barPlacementOpts, barPositions, barsFitAtSpacing, layerArea, legGap, legsForKind, spacingLayerToBars,
   stirrupLegPositions,
 } from '../js/rebar.js';
+import { drawSection, stirrupGeometry } from '../js/section-draw.js';
 import { barGeometry, validate } from '../js/section.js';
 import { fromDocument } from '../js/serialize.js';
 import { createStore } from '../js/store.js';
@@ -334,4 +335,31 @@ test('8: en ny bøylerad arver ikke en f_ywk utenfor 400–600', () => {
   assert.equal(s.addStirrup({ kind: 'link', legs: 1 }).fywk, 500);
   const src = readFileSync(here('../js/ui.js'), 'utf8');
   assert.match(src, /const fywk = f >= 400 && f <= 600 \? \{ fywk: f \} : \{\};/);
+});
+
+/* ------------------------------------------------------------------ *
+ * 9. Typebytte for en bøylerad
+ * ------------------------------------------------------------------ */
+
+test('9: legsForKind — én regel for antallet bein ved typebytte', () => {
+  assert.equal(legsForKind('link', 2), 1);
+  assert.equal(legsForKind('link', 4), 1);
+  assert.equal(legsForKind('inner', 3), 2);
+  assert.equal(legsForKind('inner', 1), 2);
+  assert.equal(legsForKind('inner', 4), 4);
+  assert.equal(legsForKind('outer', 1), 2);
+  assert.equal(legsForKind('outer', 3), 3);
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  assert.match(src, /legs: legsForKind\(el\.value, st\?\.legs\)/);
+});
+
+test('9: ingen ytre rad — figuren tegner ingen lukket omkretsbøyle', () => {
+  const s = createStore();
+  s.updateStirrup('S1', { kind: 'inner' });
+  const st = s.getState();
+  assert.equal(stirrupGeometry(st), null);
+  assert.ok(!/data-role="stirrup"/.test(drawSection(st)));
+  assert.ok(codes(st).includes('stirrup_no_outer'));
+  // Og en gammel rad uten `kind` tegnes som før.
+  assert.ok(stirrupGeometry(createStore().getState()));
 });
