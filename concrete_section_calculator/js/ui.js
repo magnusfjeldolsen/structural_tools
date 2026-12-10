@@ -744,6 +744,9 @@ export function planShorthand(p, state = {}) {
   const errors = [];
 
   let hit = collisionOf(sim);
+  // Forskyvningen ville løst kollisjonen, men lagt jern utenfor bøylen: da skal
+  // forslaget ikke være «o100» (som ville gitt en ny feil).
+  let offsetOutside = false;
   if (hit) {
     const groups = shorthandGroups(parsed).map((g) => ({ ...g }));
     let fixed = null;
@@ -763,7 +766,10 @@ export function planShorthand(p, state = {}) {
       trial[k].y_offset = (Number(other.y_offset) || 0) + Number(g.spacing) / 2;
       const q = trial.length > 1 ? { ...parsed, ...trial[0], groups: trial } : { ...parsed, ...trial[0] };
       const s2 = simulate(q);
-      if (!collisionOf(s2) && !outsideOf(s2)) fixed = { q, s2, off: trial[k].y_offset };
+      if (!collisionOf(s2)) {
+        if (!outsideOf(s2)) fixed = { q, s2, off: trial[k].y_offset };
+        else offsetOutside = true;
+      }
     });
     if (fixed) {
       parsed = fixed.q;
@@ -778,7 +784,9 @@ export function planShorthand(p, state = {}) {
     const step = Number(mine.layer.spacing) > 0 ? Number(mine.layer.spacing) / 2 : 100;
     const who = sim.ids.includes(other.layer.id) ? 'the other group' : other.layer.id;
     errors.push(`collides with ${esc(who)}: ${esc(clearanceText(hit.worst, hit.failing))} — `
-      + `${Number(mine.layer.spacing) > 0 ? `add an offset, e.g. o${fmtNumber(step, 0)}` : 'use fewer bars or a separate row'}`);
+      + (offsetOutside
+        ? `an offset of ${fmtNumber(step, 0)} would put bars outside the stirrup — use fewer bars or a separate row`
+        : Number(mine.layer.spacing) > 0 ? `add an offset, e.g. o${fmtNumber(step, 0)}` : 'use fewer bars or a separate row'));
   }
 
   const added = sim.ids.map((id) => sim.next.layers.find((l) => l.id === id)).filter(Boolean);
@@ -2255,8 +2263,9 @@ export function createUI(deps) {
     if (!el) return;
     bindNumericInput(el, (value) => {
       if (value === null) {
-        // Uleselig eller utenfor området: legg tilbake det som gjelder.
-        el.value = fmtNumber(read(store.getState()));
+        // Uleselig eller utenfor området: legg tilbake det som gjelder — i SAMME
+        // format som `syncFields` (`put` → `fmtInput`), ikke «300.00» der feltet sto «300».
+        el.value = fmtInput(read(store.getState()), 3);
         return;
       }
       write(value);
@@ -4387,7 +4396,7 @@ export function createUI(deps) {
    */
   function markIssueRows(s) {
     const flags = issueFlags(validate(s), s);
-    for (const el of $('[data-issue]')) { el.removeAttribute('data-issue'); el.classList.remove('issue-error', 'issue-warning'); }
+    for (const el of $$('[data-issue]')) { el.removeAttribute('data-issue'); el.classList.remove('issue-error', 'issue-warning'); }
     for (const [key, sev] of flags) {
       const at = key.indexOf(':');
       const el = targetElement(key.slice(0, at), key.slice(at + 1));
