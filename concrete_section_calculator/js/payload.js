@@ -42,7 +42,10 @@ import {
   activeComboTheta, barGeometry, sectionHeight, sectionPolygon, sectionWidth, shearWidth, thetaFor,
 } from './section.js';
 import { polygonProps } from './polygon.js';
-import { barPositions, equivalentStrip, layerArea, stirrupCoverDia } from './rebar.js';
+import {
+  barPlacementOpts, barPositions, equivalentStrip, isSimpleStirrupSetup, layerArea, sharedRowId,
+  stirrupKind, stirrupLegPositions,
+} from './rebar.js';
 
 /** kN → N. */
 const KN_TO_N = 1000;
@@ -84,12 +87,18 @@ function rebarEntry(layer, state) {
   // polygonet, og tegningen kaller den samme funksjonen (invariant 1).
   const geometry = barGeometry(state);
   const area = layerArea(layer);
+  // RAD (v6 §2): `row` BARE når laget deler rad med andre — da kan motoren slå
+  // sammen jernene i raden til SLS-senteravstanden. Et lag alene får ingen
+  // nøkkel, så en gammel tilstand gir nøyaktig samme bytes som før.
+  const row = sharedRowId(layer, state.layers || []);
+  const rowField = row ? { row } : {};
   if (layer.mode === 'spacing') {
     const strip = equivalentStrip(layer, geometry.h);
     return {
       id: layer.id,
       kind: 'strip',
       area,
+      ...rowField,
       strip: { width: strip.width, height: strip.height, z: strip.z },
     };
   }
@@ -97,6 +106,7 @@ function rebarEntry(layer, state) {
     id: layer.id,
     kind: 'bars',
     area,
+    ...rowField,
     // SPENNLAG (sak #84). Feltet finnes BARE for et spennlag, slik at et slakt lag gir
     // nøyaktig samme payload som før. Tallene sendes rått — fortegnet kontrolleres i
     // motoren (`csc_prestress.prestress_material`), som feiler høylytt på et negativt
@@ -104,7 +114,10 @@ function rebarEntry(layer, state) {
     ...(isPrestressedLayer(layer) ? { prestress: prestressEntry(layer.prestress) } : {}),
     // IKKE regn koordinatene her. Se invariant 1.
     //
-    // `stirrup_dia` MAA overstyres. `barPositions` leser `opts.stirrup_dia` for
+    // `barPlacementOpts`: samme argumenter som figuren og valideringen — sideveis
+    // innrykk fra den YTRE bøyla og søskenlagene i en delt rad (v6 §1.1).
+    //
+    // Historikk: `stirrup_dia` MAA overstyres. `barPositions` leser `opts.stirrup_dia` for
     // den vannrette innrykkingen, og det TILSTANDSFELTET finnes ikke lenger —
     // boeyla bor bare i `shear.stirrups`. Sendte vi `state` raatt, ville
     // payloaden regnet hvert jern med boeyle = 0 og lagt dem Ø_boeyle for langt
@@ -112,7 +125,7 @@ function rebarEntry(layer, state) {
     // MAALT paa standardbjelken: payloaden ga y = 105 der tegningen ga 93.
     // Ingenting krasjer, og `M_Rd` endrer seg knapt for enakset boeyning fordi
     // `z` er riktig — det er nettopp derfor den er farlig.
-    bars: barPositions(layer, geometry, { ...state, stirrup_dia: stirrupCoverDia(state) }),
+    bars: barPositions(layer, geometry, barPlacementOpts(state)),
   };
 }
 
@@ -228,16 +241,27 @@ function prestressPayload(state) {
  */
 function shearSection(state) {
   const shear = state.shear || {};
+  // FLERE RADER (v6 §2): `kind` og de FAKTISKE beinposisjonene `leg_y` (fra
+  // `stirrupLegPositions`, samme bein som figuren tegner) sendes bare når
+  // oppsettet ikke er det enkle fra før v6 — ellers ville hver gamle payload
+  // fått to nye nøkler, og fixturene ville ikke lenger vært bit-identiske.
+  // Motoren regner som før når feltene mangler.
+  const simple = isSimpleStirrupSetup(state);
+  const legs = simple ? [] : stirrupLegPositions(state, barGeometry(state));
   return {
     strut_angle_deg: num(shear.strut_angle_deg),
     z_factor: num(shear.z_factor),
-    stirrups: (shear.stirrups || []).map((st) => ({
+    stirrups: (shear.stirrups || []).map((st, i) => ({
       id: st.id,
       dia: num(st.dia),
       spacing: num(st.spacing),
       legs: num(st.legs),
       fywk: num(st.fywk),
       alpha: num(st.alpha),
+      ...(simple ? {} : {
+        kind: stirrupKind(st, i),
+        leg_y: legs.filter((l) => l.row_index === i).map((l) => l.y).sort((a, b) => a - b),
+      }),
     })),
   };
 }
