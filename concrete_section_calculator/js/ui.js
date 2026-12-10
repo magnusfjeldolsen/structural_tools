@@ -72,8 +72,8 @@ import { prestressMoments } from './payload.js';
 import { bindNumericInput, evaluate } from './numeric-input.js';
 import { aswPerSpacing, hasSlsCombo, layerArea, layerBarCount, layerDepth, recomputeAutoDc,
   stackedDc, suggestedDc, totalArea, totalAswPerSpacing,
-  barPlacementOpts, barPositions, layerRows, resolveRows, rowLinkProblem, sharedRowId,
-  stirrupKind, STIRRUP_KINDS } from './rebar.js';
+  barPlacementOpts, barPositions, layerRows, layerSpan, minClearBetween, resolveRows, rowLinkProblem, sharedRowId,
+  stirrupCoverDia, stirrupKind, STIRRUP_KINDS } from './rebar.js';
 import { activeComboTheta, allowedAnalyses, axialForcesPresent, barGeometry, derived, minShearChord, sectionHeight, sectionPolygon, sectionWidth,
   thetaFor, validate } from './section.js';
 import { parseSectionDocument, polygonProps, rectanglePolygon, toSectionDocument } from './polygon.js';
@@ -83,7 +83,7 @@ import { momentCurvatureSvg, nmDomainSvg, radialUtilisation } from './charts.js'
 import { attachChartTips } from './chart-tips.js';
 import { attachHints } from './hints.js';
 import { isCancellable, phaseLabel, TOTAL_DOWNLOAD_BYTES } from './solver-client.js';
-import { RUN_ALL, defaultState } from './store.js';
+import { RUN_ALL, createStore, defaultState } from './store.js';
 import { fromDocument, toDocument } from './serialize.js';
 import { toLink } from './share-link.js';
 import {
@@ -303,117 +303,142 @@ const CALC_VERB = {
  * ================================================================== */
 
 /**
- * Tolker korthåndslinja.
+ * Tolker korthåndslinja. Grammatikken (det samme står i `?`-hjelpen):
  *
- *   `3Ø20 b 50`      3 stk Ø20, underkant, d_c = 50
+ *   `3Ø20 b 50`       3 stk Ø20, underkant, d_c = 50
  *   `2x25 t`          2 stk Ø25, overkant, d_c avledet
- *   `Ø12 c113 b 31`   Ø12 c/c 113, underkant, d_c = 31
+ *   `Ø12 c113 b 31`   Ø12 c/c 113 (platelag), underkant, d_c = 31
  *   `Ø10/150`         Ø10 c/c 150, underkant, d_c avledet
  *
  * v6 (sak #102) — jerngrupper i samme rad:
  *
- *   `+ 3Ø12 b`        samme rad som SIST tilføyde lag på samme kant
- *   `+L1 3Ø12 b`      samme rad som L1 (formen `shorthandOf` skriver, så den runder)
- *   `5Ø16 c200 b`     bjelke: 5 jern med c/c 200 (i stedet for automatisk fordeling)
- *   `4Ø12 c200 o100`  … og forskjøvet 100 mm sideveis
+ *   `+ 3Ø12 b`               samme rad som SIST tilføyde lag på samme kant
+ *   `+L1 3Ø12 b`             samme rad som L1 (formen `shorthandOf` skriver, så den runder)
+ *   `5Ø16 c200 b`            bjelke: 5 jern med c/c 200 (i stedet for automatisk fordeling)
+ *   `4Ø12 c200 o100`         … og forskjøvet 100 mm sideveis
+ *   `5Ø16 c200 + 4Ø12 c200 b` to grupper i SAMME nye rad; kant og d_c gjelder raden
  *
- * `c200` i en BJELKE betyr c/c bare når et antall står foran (`5Ø16 c200`). Uten
- * antall (`Ø12 c113`) er det platelaget det alltid har vært — alt parseren godtok
- * før, skal den godta likt nå.
+ * `s200` betyr det samme som `c200` (begge skrivemåtene brukes på tegninger).
+ * `dc50`/`d_c 50` er en eksplisitt d_c; et løst tall gjør det samme, som før.
+ *
+ * ALT SOM IKKE FORSTÅS, ER EN FEIL — med en melding som sier hva. Parseren før
+ * v6-rettingen tok hvert ukjent tall som d_c og hoppet stille over ukjent tekst:
+ * `5Ø16 c200 + 4Ø12 c200 b` ble ETT lag med d_c 4, og `Ø16 o100` ble d_c 100.
+ * Alle linjer den gamle parseren ga et fornuftig lag av, gir fortsatt nøyaktig
+ * det samme (differensialkorpuset i `v6-ui.test.mjs`); det som avvises nå, er
+ * linjer der den gamle tolkningen var en gjetning brukeren ikke kunne se.
+ *
+ * `c200` i en BJELKE betyr c/c-gruppe bare når et antall står foran (`5Ø16 c200`).
+ * Uten antall (`Ø12 c113`) er det platelaget det alltid har vært.
+ *
+ * `o<tall>` er sideforskyvning og gjelder BARE en bjelkegruppe med c/c. Uten c/c
+ * avvises den med en forklaring i stedet for å bli d_c, slik den ble før.
  *
  * `b`/`bottom` og `t`/`top` er de engelske kantordene; de gamle norske
- * (`uk`/`underkant`/`bunn`, `ok`/`overkant`/`topp`) godtas FORTSATT — å fjerne
- * dem ville vært å ta noe fra brukeren uten grunn, bare fordi skjermteksten nå
- * er engelsk.
+ * (`uk`/`underkant`/`bunn`, `ok`/`overkant`/`topp`) godtas FORTSATT.
  *
- * `dcGiven` sier om brukeren SKREV `d_c`. Merk at et NYTT lag likevel alltid
- * legges inn med `dc_auto: true` av `store.addLayer` (endringsrunde 2 §3.4) —
- * det er `addFromShorthand()` under som, når `dcGiven` er sann, ETTERSENDER
- * verdien som en egen `updateLayer`-kall, for det er DEN handlingen som låser
- * laget (§3.1: «brukeren skriver en verdi i d_c-feltet»).
+ * `dcGiven` sier om brukeren SKREV `d_c`. Selve innleggingen går gjennom
+ * `applyShorthand`, som både forhåndsvisningen og «Add» bruker.
  *
- * `row_with` er med BARE når linja ba om en delt rad og et lag å dele med finnes;
- * `rowRequested` sier at den ba om det (så forhåndsvisningen kan si fra når det
- * ikke finnes noe lag på kanten). Et vanlig lag får ingen av de nye nøklene, og
- * returverdien er da nøyaktig den gamle.
- *
- * @returns {{mode:string, dia:number, count?:number, spacing?:number, y_offset?:number,
- *            row_with?:string, rowRequested?:boolean,
- *            edge:string, dc:number, dcGiven:boolean}|null} `null` ved uleselig linje
+ * @returns {null|{error:string}|{mode:string, dia:number, count?:number, spacing?:number,
+ *            y_offset?:number, row_with?:string, rowRequested?:boolean, groups?:Array<object>,
+ *            edge:string, dc:number, dcGiven:boolean}}
+ *          `null` for en tom linje, `{error}` for en linje som ikke kan legges inn.
+ *          Én gruppe gir den flate formen fra før; flere grupper legger i tillegg
+ *          alle i `groups` (den første står også flatt).
  */
 export function parseShorthand(raw, state = {}) {
-  let t = ` ${String(raw ?? '').toLowerCase().replace(/,/g, '.').trim()} `;
-  if (!t.trim()) return null;
+  const src = String(raw ?? '').trim();
+  if (!src) return null;
+  // Samme lengde etter `toLowerCase` for alt vi godtar (ASCII og Ø/ø), så indekser
+  // fra `src` gjelder i `t` også — id-en må leses med sin egen store/små bokstav.
+  let t = src.toLowerCase().replace(/,/g, '.');
+  let srcRest = src;
+  const layers = Array.isArray(state.layers) ? state.layers.filter(Boolean) : [];
 
-  // `+` FØRST, før kantordene: `+l2` ville ellers latt `l2` bli stående og gitt et
-  // tall (2) som `rest` under tok for en d_c.
+  // `+` FØRST: `+l2` ville ellers latt `l2` bli stående som ukjent tekst.
   let rowRequested = false;
-  let rowTarget = null;
-  const plus = t.match(/^\s*\+\s*(l\d+)?/);
-  if (plus) {
+  let target = null;
+  const lead = src.match(/^\+\s*/);
+  if (lead) {
     rowRequested = true;
-    rowTarget = plus[1] ? plus[1].toUpperCase() : null;
-    t = ` ${t.slice(plus[0].length)} `;
+    t = t.slice(lead[0].length);
+    srcRest = srcRest.slice(lead[0].length);
+    const tok = (srcRest.match(/^\S+/) || [''])[0];
+    // Først en id som FINNES (uansett form — en lastet fil kan ha `UK1` eller `A`),
+    // deretter noe som ser ut som en id, så meldingen kan si at den mangler.
+    const exact = layers.find((l) => String(l.id) === tok)
+      || layers.find((l) => String(l.id).toLowerCase() === tok.toLowerCase());
+    if (tok && exact && !EDGE_WORD.test(` ${tok.toLowerCase()} `)) {
+      target = exact;
+    } else if (/^[a-z_][\w.-]*$/i.test(tok) && !EDGE_WORD.test(` ${tok.toLowerCase()} `)
+               && !/^(dc|d_c|o|c|s|cc)\d/i.test(tok)) {
+      return { error: `${tok} does not exist — layers here: ${layers.map((l) => l.id).join(', ') || 'none'}.` };
+    }
+    if (target) {
+      t = t.slice(tok.length);
+      srcRest = srcRest.slice(tok.length);
+    }
   }
 
-  let edge = 'bottom';
-  if (/\b(ok|overkant|topp|top|t)\b/.test(t)) {
-    edge = 'top';
-    t = t.replace(/\b(ok|overkant|topp|top|t)\b/g, ' ');
-  } else {
-    t = t.replace(/\b(uk|underkant|bunn|bottom|b)\b/g, ' ');
+  // «mm» etter et tall er bare enheten (`c200mm`).
+  t = ` ${t.replace(/(\d)\s*mm\b/g, '$1')} `;
+  // Kantord limt til et tall (`3Ø20b`, `b50`, `t50`) skilles ut. Den gamle parseren
+  // godtok `b50`/`3Ø20b` (kanten var uansett «bottom»), men leste `t50` og `3Ø20t`
+  // stille som UNDERKANT — `\b` ser ingen ordgrense mellom `t` og et siffer.
+  t = t.replace(/(\d)(ok|uk|t|b)(?![a-zø])/g, '$1 $2').replace(/(?<![a-zø])(ok|uk|t|b)(?=\d)/g, '$1 ');
+  if (/\+\s*\+/.test(t) || /\+\s*$/.test(t) || /^\s*\+/.test(t)) {
+    return { error: 'Empty group between “+” signs.' };
   }
-
-  let spacing = null;
-  let m = t.match(/(?:c\/?c|cc|c|\/)\s*(\d+(?:\.\d+)?)/);
-  if (m) { spacing = Number(m[1]); t = t.replace(m[0], ' '); }
-
-  let count = null;
-  let dia = null;
-  m = t.match(/(\d+)\s*[x×*]\s*(?:ø|o)?\s*(\d+(?:\.\d+)?)/);
-  if (m) { count = Number(m[1]); dia = Number(m[2]); t = t.replace(m[0], ' '); }
-  if (dia === null) {
-    m = t.match(/(\d+)\s*ø\s*(\d+(?:\.\d+)?)/);
-    if (m) { count = Number(m[1]); dia = Number(m[2]); t = t.replace(m[0], ' '); }
-  }
-  if (dia === null) {
-    m = t.match(/ø\s*(\d+(?:\.\d+)?)/);
-    if (m) { dia = Number(m[1]); t = t.replace(m[0], ' '); }
-  }
-  if (dia === null || !(dia > 0)) return null;
-
-  // Sideforskyvning (`o100`, `o-50`). ETTER Ø-mønstrene: `2xo25` bruker `o` som Ø.
-  let yOffset = null;
-  m = t.match(/(?:^|\s)o\s*(-?\d+(?:\.\d+)?)/);
-  if (m) { yOffset = Number(m[1]); t = t.replace(m[0], ' '); }
-
-  const rest = (t.match(/\d+(?:\.\d+)?/g) || []).map(Number);
-  const dcGiven = rest.length > 0;
-  const dc = dcGiven ? rest[0] : suggestedDc(state, dia);
 
   const isSlab = state.sectionType === 'slab';
-  const beamSpacing = !isSlab && spacing !== null && count !== null;
-
-  let out;
-  if (spacing !== null && !beamSpacing) {
-    out = { mode: 'spacing', dia, spacing, edge, dc, dcGiven };
-  } else {
-    out = { mode: 'bars', dia, count: count === null ? 1 : count, edge, dc, dcGiven };
-    if (beamSpacing) out.spacing = spacing;
-    // Forskyvningen gjelder bare en gruppe med egen c/c (spec §1.1).
-    if (beamSpacing && yOffset !== null && yOffset !== 0) out.y_offset = yOffset;
+  const segments = t.split('+');
+  const groups = [];
+  const edges = new Set();
+  const dcs = [];
+  for (let k = 0; k < segments.length; k++) {
+    const g = parseGroup(segments[k], isSlab);
+    if (g.error) return { error: segments.length > 1 ? `Group ${k + 1}: ${g.error}` : g.error };
+    g.edges.forEach((e) => edges.add(e));
+    dcs.push(...g.dcs);
+    groups.push(g.group);
   }
 
-  if (rowRequested) {
-    out.rowRequested = true;
-    const layers = Array.isArray(state.layers) ? state.layers : [];
+  if (edges.size > 1) return { error: 'Both top and bottom given — use one of t / b.' };
+  if (dcs.length > 1) {
+    return { error: `Two d_c values (${dcs.join(' and ')}) — give d_c once for the row, or leave it out.` };
+  }
+  const modes = new Set(groups.map((g) => g.mode));
+  if (modes.size > 1) {
+    return { error: `${MODE_MIX_TEXT} — write every group as nØd (count) or every group as Ød c… (per metre).` };
+  }
+
+  let edge = edges.size ? [...edges][0] : 'bottom';
+  if (target) {
+    if (edges.size && target.edge !== edge) {
+      return { error: `${target.id} is on the ${target.edge} edge — write ${target.edge === 'top' ? 't' : 'b'}, or leave out +${target.id}.` };
+    }
+    edge = target.edge === 'top' ? 'top' : 'bottom';
+  } else if (rowRequested) {
     // «Sist tilføyde lag på samme kant» = det siste i `layers` på kanten: storen
     // legger nye lag til bakerst, og duplikater rett etter kilden.
-    const target = rowTarget
-      ? layers.find((l) => l && l.id === rowTarget && l.edge === edge)
-      : layers.filter((l) => l && l.edge === edge).pop();
+    target = layers.filter((l) => l.edge === edge).pop() || null;
+  }
+  if (target) {
+    const problem = rowLinkProblem({ ...groups[0], id: '__new__', edge, row_with: target.id }, layers);
+    if (problem === 'row_with_mode_mismatch') {
+      return { error: `${MODE_MIX_TEXT}: ${target.id} is ${target.mode === 'spacing' ? 'per metre' : 'a bar count'}.` };
+    }
+    if (problem) return { error: `Cannot share a row with ${target.id}: ${ROW_PROBLEM_TEXT[problem] || problem}.` };
+  }
+
+  const dcGiven = dcs.length > 0;
+  const out = { ...groups[0], edge, dc: dcGiven ? dcs[0] : suggestedDc(state, groups[0].dia), dcGiven };
+  if (rowRequested) {
+    out.rowRequested = true;
     if (target) out.row_with = target.id;
   }
+  if (groups.length > 1) out.groups = groups;
   return out;
 }
 
@@ -422,82 +447,363 @@ export function parseShorthand(raw, state = {}) {
  *
  * Runder med `parseShorthand`: en delt rad skrives `+L1 …` (eksplisitt mål, ikke
  * bare `+`, som ville betydd «siste lag på kanten» og kunne pekt et annet sted),
- * bjelkens c/c som `c200` og forskyvningen som `o100`. Et lag uten de nye feltene
- * gir nøyaktig den gamle strengen.
+ * bjelkens c/c som `c200` og forskyvningen som `o100`. Id-en skrives som den er
+ * (`+UK1`), og parseren slår den opp slik. Et lag uten de nye feltene gir nøyaktig
+ * den gamle strengen.
  */
 export function shorthandOf(layer = {}) {
   const e = layer.edge === 'top' ? 't' : 'b';
+  const row = layer.row_with ? `+${layer.row_with} ` : '';
   if (layer.mode === 'spacing') {
-    const row = layer.row_with ? `+${layer.row_with} ` : '';
     return `${row}Ø${layer.dia} c${fmtNumber(layer.spacing, 0)} ${e} ${fmtNumber(layer.dc, 0)}`;
   }
-  const row = layer.row_with ? `+${layer.row_with} ` : '';
   const cc = Number(layer.spacing) > 0 ? ` c${fmtInput(layer.spacing, 1)}` : '';
   const off = cc && Number(layer.y_offset) ? ` o${fmtInput(layer.y_offset, 1)}` : '';
   return `${row}${layer.count}Ø${layer.dia}${cc}${off} ${e} ${fmtNumber(layer.dc, 0)}`;
 }
 
 /**
- * Hva linja BLIR, i ord, før brukeren trykker Enter (v6 §5).
+ * Korthånden i `?`-hjelpen. Hvert eksempel er en linje parseren GODTAR (testet i
+ * `v6-ui.test.mjs`), så hjelpen kan ikke love noe parseren har sluttet å forstå.
+ */
+export const SHORTHAND_HELP = Object.freeze([
+  { line: '4Ø16 b', help: '4 bars Ø16 at the bottom; d_c is derived (next in the EC2 8.2 stack). Also 4x16, 4ø16.' },
+  { line: '5Ø12 t 45', help: 't = top, b = bottom (default). A plain number is d_c in mm — or write dc45.' },
+  { line: '+ 3Ø12 b', help: '+ first: same row as the last layer on that edge; the bars are interleaved.' },
+  { line: '+L1 2Ø20 b', help: 'Same row as layer L1 (any layer id). The row decides d_c.' },
+  { line: '5Ø16 c200 b', help: 'Beam: 5 bars at c/c 200 (s200 also works), centred.' },
+  { line: '4Ø12 c200 o100 b', help: 'o100 shifts a c/c group 100 mm sideways — needs a count and a c/c.' },
+  { line: '5Ø16 c200 + 4Ø12 c200 b', help: 'Two groups in one new row. Same c/c on top of each other is offset s/2 automatically.' },
+  { line: 'Ø12 c150 b', help: 'Slab (or per metre): Ø12 at c/c 150. Also Ø12/150.' },
+]);
+
+/** Kantordene, som hele ord (`\b` uten `u`-flagg, som parseren alltid har brukt). */
+const EDGE_WORD = /\b(ok|overkant|topp|top|t|uk|underkant|bunn|bottom|b)\b/;
+const TOP_WORDS = new Set(['ok', 'overkant', 'topp', 'top', 't']);
+
+/** Antall mot per meter. Den gamle teksten («bars and c/c cannot be mixed») var feil:
+ *  en bjelkegruppe MED c/c (`4Ø12 c200`) kan godt dele rad med auto-jern. */
+const MODE_MIX_TEXT = 'A row cannot mix a bar count (e.g. 4Ø12) with bars per metre (e.g. Ø12 c150)';
+
+/**
+ * Én gruppe (`5Ø16 c200 o100`) pluss de kant-/d_c-ordene som står i samme bit.
+ * Rekkefølgen på mønstrene er den gamle parserens (kant → c/c → antall×Ø → Ø),
+ * så alt den godtok, leses likt; nytt er at resten MÅ være tomt.
+ */
+function parseGroup(seg, isSlab) {
+  let t = ` ${seg} `;
+  const edges = [];
+  const dcs = [];
+  t = t.replace(new RegExp(EDGE_WORD.source, 'g'), (w) => {
+    edges.push(TOP_WORDS.has(w) ? 'top' : 'bottom');
+    return ' ';
+  });
+  t = t.replace(/(?<![a-zø])d_?c\s*[=:]?\s*(\d+(?:\.\d+)?)/g, (_, v) => { dcs.push(Number(v)); return ' '; });
+
+  const spacings = [];
+  t = t.replace(/(?<![a-zø])(?:c\/?c|c|s|\/)\s*(\d+(?:\.\d+)?)/g, (_, v) => { spacings.push(Number(v)); return ' '; });
+  if (spacings.length > 1) return { error: `Two spacings (${spacings.join(' and ')}) in one group.` };
+  const spacing = spacings.length ? spacings[0] : null;
+
+  let count = null;
+  let dia = null;
+  const take = (re, withCount) => {
+    if (dia !== null) return;
+    const m = t.match(re);
+    if (!m) return;
+    if (withCount) { count = Number(m[1]); dia = Number(m[2]); } else dia = Number(m[1]);
+    t = t.replace(m[0], ' ');
+  };
+  take(/(\d+)\s*[x×*]\s*(?:ø|o)?\s*(\d+(?:\.\d+)?)/, true);
+  take(/(\d+)\s*ø\s*(\d+(?:\.\d+)?)/, true);
+  take(/ø\s*(\d+(?:\.\d+)?)/, false);
+  if (dia === null) return { error: 'No bar size — write e.g. 4Ø16, 2x25 or Ø12 c150.' };
+  if (!(dia > 0)) return { error: `Bar size Ø${dia} is not a diameter.` };
+  if (/ø\s*\d|\d\s*[x×*]\s*\d/.test(t)) return { error: 'Two bar sizes in one group — separate groups with “+”, e.g. 4Ø16 + 3Ø12 b.' };
+  if (count !== null && !(Number.isInteger(count) && count >= 1)) return { error: `Bar count ${count} — needs at least 1.` };
+
+  // Sideforskyvning (`o100`, `o-50`). ETTER Ø-mønstrene: `2xo25` bruker `o` som Ø.
+  let yOffset = null;
+  t = t.replace(/(?<![a-zø])o\s*(-?\d+(?:\.\d+)?)/g, (_, v) => { yOffset = Number(v); return ' '; });
+
+  // Resten: løse tall er d_c (som før); alt annet er ukjent og stopper linja.
+  for (const tok of t.trim().split(/\s+/).filter(Boolean)) {
+    if (/^\d+(?:\.\d+)?$/.test(tok)) dcs.push(Number(tok));
+    else return { error: `Don’t understand “${tok}”. Press ? for the shorthand.` };
+  }
+
+  const beamSpacing = !isSlab && spacing !== null && count !== null;
+  if (yOffset !== null && !beamSpacing) {
+    return {
+      error: isSlab
+        ? `Offset o${yOffset} is for beam groups at c/c — slab rows interleave by themselves.`
+        : `Offset o${yOffset} needs a bar count and a c/c, e.g. 4Ø12 c200 o${yOffset}.`,
+    };
+  }
+  let group;
+  if (spacing !== null && !beamSpacing) {
+    if (!(spacing > 0)) return { error: 'The c/c must be larger than 0.' };
+    group = { mode: 'spacing', dia, spacing };
+  } else {
+    group = { mode: 'bars', dia, count: count === null ? 1 : count };
+    if (beamSpacing) {
+      if (!(spacing > 0)) return { error: 'The c/c must be larger than 0.' };
+      group.spacing = spacing;
+    }
+    // Forskyvningen gjelder bare en gruppe med egen c/c (spec §1.1).
+    if (beamSpacing && yOffset !== null && yOffset !== 0) group.y_offset = yOffset;
+  }
+  return { group, edges, dcs };
+}
+
+/** Gruppene i en tolket linje — `groups` når det er flere, ellers den flate formen. */
+function shorthandGroups(p) {
+  if (Array.isArray(p.groups) && p.groups.length) return p.groups;
+  const { mode, dia, count, spacing, y_offset } = p;
+  const g = { mode, dia };
+  if (mode === 'spacing') g.spacing = spacing;
+  else {
+    g.count = count;
+    if (Number(spacing) > 0) g.spacing = spacing;
+    if (Number(y_offset)) g.y_offset = y_offset;
+  }
+  return [g];
+}
+
+/**
+ * Legger en tolket linje inn i `store` — ÉN vei, brukt både av «Add» (den ekte
+ * storen) og av forhåndsvisningen (en kopi, `planShorthand`). Det er det som gjør
+ * at forhåndsvisningen ikke kan si noe annet enn det som blir lagt inn: før gikk
+ * de to hver sin vei, og `4Ø16 b` ble vist på d_c 53 og lagt inn stablet på 90.
  *
- * Svaret regnes på den tilstanden laget faktisk ville havnet i: det nye laget legges
- * på en kopi av lagene, `recomputeAutoDc` gir `d_c` (et lag i en delt rad ligger an
- * mot samme bøyle som raden, ikke stablet innenfor den), og `barPositions` gir
- * rekkefølgen i raden — de samme funksjonene payloaden og figuren bruker, så
- * forhåndsvisningen kan ikke si noe annet enn det som blir tegnet.
+ * `store.addLayer` stabler ALLTID det nye laget med `dc_auto: true` (§3.4); en
+ * d_c brukeren skrev, ettersendes som `updateLayer`, for DET er handlingen som
+ * låser laget (§3.1). Den låser den FØRSTE gruppen — de andre i samme rad legger
+ * seg an mot samme flate (`recomputeAutoDc`).
  *
- * Et vanlig lag gir NØYAKTIG den gamle linja.
+ * @returns {string[]} id-ene til lagene som ble lagt inn
+ */
+export function applyShorthand(store, p) {
+  const ids = [];
+  shorthandGroups(p).forEach((g, k) => {
+    const rowWith = k === 0 ? p.row_with : ids[0];
+    const layer = store.addLayer({ ...g, edge: p.edge, ...(rowWith ? { row_with: rowWith } : {}) });
+    ids.push(layer.id);
+  });
+  if (p.dcGiven && !p.row_with) store.updateLayer(ids[0], { dc: p.dc });
+  return ids;
+}
+
+/**
+ * Jernene i raden laget ligger i, og radens verste nabopar og overheng — samme
+ * regnestykke som `rowSpacingIssues` i section.js (barPositions + minClearBetween
+ * + bøylas innerside), men med lagene som OBJEKTER, så teksten kan si hvilke to
+ * grupper som kolliderer. Brukes av forhåndsvisningen og av valideringsmeldingene.
+ *
+ * @returns {{row:object, worst:null|{a:object,b:object,free:number,need:number}, failing:number,
+ *            outside:null|{bar:object, over:number}}|null}
+ */
+export function rowClearance(state, layerId) {
+  const layers = state.layers || [];
+  const row = layerRows(layers).find((r) => r.layers.some((l) => l.id === layerId));
+  if (!row) return null;
+  const geometry = barGeometry(state);
+  const opts = barPlacementOpts(state);
+  const bars = [];
+  for (const l of row.layers) for (const p of barPositions(l, geometry, opts) || []) bars.push({ ...p, layer: l });
+  bars.sort((a, b) => a.y - b.y);
+  let worst = null;
+  let failing = 0;
+  for (let k = 0; k + 1 < bars.length; k++) {
+    const a = bars[k];
+    const b = bars[k + 1];
+    const free = (b.y - a.y) - (Number(a.dia) + Number(b.dia)) / 2;
+    const need = minClearBetween(a.dia, b.dia, state.spacing);
+    if (free < need - 1e-9) {
+      failing += 1;
+      if (!worst || need - free > worst.need - worst.free) worst = { a, b, free, need };
+    }
+  }
+  let outside = null;
+  if (row.layers[0].mode !== 'spacing' && bars.length) {
+    const span = layerSpan(row.layers[0], geometry);
+    if (!(geometry.polygon && !span)) {
+      const yc = span ? (span[0] + span[1]) / 2 : 0;
+      const inner = (span ? (span[1] - span[0]) / 2 : Number(geometry.b) / 2)
+        - (Number(state.cover_side) || 0) - (Number(opts.stirrup_dia) || 0);
+      const first = bars[0];
+      const last = bars[bars.length - 1];
+      const overL = (yc - inner) - (first.y - first.dia / 2);
+      const overR = (last.y + last.dia / 2) - (yc + inner);
+      if (Math.max(overL, overR) > 1e-6) outside = overL >= overR ? { bar: first, over: overL } : { bar: last, over: overR };
+    }
+  }
+  return { row, worst, failing, outside };
+}
+
+/** «Ø16 (L1)» — jernet med laget det hører til, for meldinger. */
+function barName(bar) {
+  return `Ø${fmtNumber(bar.dia, 0)} (${bar.layer.id})`;
+}
+
+/** Fri avstand-meldingen på engelsk med tall, felles for forhåndsvisning og validering. */
+function clearanceText(worst, failing) {
+  // Negativ fri avstand er overlapp — «-9 mm clear» leses som en trykkfeil.
+  const gap = worst.free < 0 ? `overlap by ${fmtNumber(-worst.free, 1)} mm` : `have ${fmtNumber(worst.free, 1)} mm clear`;
+  return `${barName(worst.a)} and ${barName(worst.b)} ${gap}, `
+    + `EC2 8.2(2) needs ${fmtNumber(worst.need, 1)} mm`
+    + (failing > 1 ? ` (${failing} neighbouring pairs too close)` : '');
+}
+
+/**
+ * Det linja VIL gjøre: tilstanden etter at den er lagt inn (regnet med `applyShorthand`
+ * på en kopi av storen) og det som er galt med den.
+ *
+ * `errors` stopper «Add»; `notes` er opplysninger (automatisk forskyvning, at det
+ * ikke fantes noe lag å dele rad med). `parsed` er linja slik den SKAL legges inn —
+ * med en eventuell automatisk forskyvning — og er det «Add» sender til storen.
+ *
+ * AUTOMATISK FORSKYVNING: `Ø16 c200 + Ø12 c200` betyr for en ingeniør «flettet», ikke
+ * «oppå hverandre». Har en ny c/c-gruppe ingen `o` og kolliderer med en gruppe med
+ * SAMME c/c i raden, forskyves den s/2 — men bare når det faktisk løser kollisjonen.
+ * Ellers står kollisjonen som feil med forslaget.
+ */
+export function planShorthand(p, state = {}) {
+  if (!p) return null;
+  if (p.error) return { errors: [esc(p.error)], notes: [], parsed: p };
+  const simulate = (q) => {
+    const st = createStore(state);
+    const ids = applyShorthand(st, q);
+    return { ids, next: st.getState() };
+  };
+  const collisionOf = (sim) => {
+    for (const id of sim.ids) {
+      const c = rowClearance(sim.next, id);
+      if (c && c.worst && (sim.ids.includes(c.worst.a.layer.id) || sim.ids.includes(c.worst.b.layer.id))) return c;
+    }
+    return null;
+  };
+
+  let parsed = p;
+  let sim = simulate(parsed);
+  const notes = [];
+  const errors = [];
+
+  let hit = collisionOf(sim);
+  if (hit) {
+    const groups = shorthandGroups(parsed).map((g) => ({ ...g }));
+    let fixed = null;
+    const outsideOf = (s) => s.ids.some((id) => {
+      const c = rowClearance(s.next, id);
+      return c && c.outside;
+    });
+    // Bakfra: i `Ø16 c200 + Ø12 c200` er det Ø12 som skal flyttes, ikke gruppen
+    // brukeren skrev først (og som de andre forholder seg til).
+    groups.map((g, k) => [g, k]).reverse().forEach(([g, k]) => {
+      if (fixed || !(Number(g.spacing) > 0) || g.y_offset || g.mode !== 'bars') return;
+      const mine = sim.ids[k];
+      const other = [hit.worst.a.layer, hit.worst.b.layer].find((l) => l.id !== mine);
+      const meInPair = hit.worst.a.layer.id === mine || hit.worst.b.layer.id === mine;
+      if (!meInPair || !other || Number(other.spacing) !== Number(g.spacing)) return;
+      const trial = groups.map((x) => ({ ...x }));
+      trial[k].y_offset = (Number(other.y_offset) || 0) + Number(g.spacing) / 2;
+      const q = trial.length > 1 ? { ...parsed, ...trial[0], groups: trial } : { ...parsed, ...trial[0] };
+      const s2 = simulate(q);
+      if (!collisionOf(s2) && !outsideOf(s2)) fixed = { q, s2, off: trial[k].y_offset };
+    });
+    if (fixed) {
+      parsed = fixed.q;
+      sim = fixed.s2;
+      hit = null;
+      notes.push(`offset ${fmtNumber(fixed.off, 0)} mm (auto), interleaved`);
+    }
+  }
+  if (hit) {
+    const other = sim.ids.includes(hit.worst.a.layer.id) ? hit.worst.b : hit.worst.a;
+    const mine = other === hit.worst.a ? hit.worst.b : hit.worst.a;
+    const step = Number(mine.layer.spacing) > 0 ? Number(mine.layer.spacing) / 2 : 100;
+    const who = sim.ids.includes(other.layer.id) ? 'the other group' : other.layer.id;
+    errors.push(`collides with ${esc(who)}: ${esc(clearanceText(hit.worst, hit.failing))} — `
+      + `${Number(mine.layer.spacing) > 0 ? `add an offset, e.g. o${fmtNumber(step, 0)}` : 'use fewer bars or a separate row'}`);
+  }
+
+  const added = sim.ids.map((id) => sim.next.layers.find((l) => l.id === id)).filter(Boolean);
+  // Utenfor bøylen — sideveis (raden er for bred) og loddrett (d_c for liten).
+  for (const id of sim.ids) {
+    const c = rowClearance(sim.next, id);
+    if (c && c.outside && sim.ids.includes(c.outside.bar.layer.id)) {
+      errors.push(`the outer ${esc(barName(c.outside.bar))} is ${fmtNumber(c.outside.over, 1)} mm outside the stirrup — fewer bars or a smaller c/c`);
+      break;
+    }
+  }
+  if (parsed.dcGiven && !parsed.row_with) {
+    const l = added[0];
+    const need = suggestedDc(sim.next, l.dia);
+    if (Number(l.dc) < need - 1e-6) {
+      const st = stirrupCoverDia(sim.next);
+      errors.push(`d<sub>c</sub> ${fmtNumber(l.dc, 1)} puts Ø${fmtNumber(l.dia, 0)} outside the stirrup — needs ≥ `
+        + `cover ${fmtNumber(sim.next.cover, 0)}${st > 0 ? ` + stirrup Ø${fmtNumber(st, 0)}` : ''} + Ø${fmtNumber(l.dia, 0)}/2 = ${fmtNumber(need, 1)} mm`);
+    }
+  }
+  if (parsed.dcGiven && parsed.row_with) {
+    // Raden bestemmer d_c for et lag som blir med i en eksisterende rad. Samme tall
+    // (det `shorthandOf` skriver) er greit; et annet ville flyttet hele raden.
+    const l = added[0];
+    if (Math.abs(Number(l.dc) - Number(parsed.dc)) > 0.5) {
+      errors.push(`the row of ${esc(parsed.row_with)} puts Ø${fmtNumber(l.dia, 0)} at d<sub>c</sub> ${fmtNumber(l.dc, 1)} — leave out d<sub>c</sub>`);
+    }
+  }
+  if (parsed.rowRequested && !parsed.row_with) {
+    notes.push(`no layer on the ${parsed.edge} edge to share a row with — own row`);
+  }
+  return { errors, notes, parsed, ids: sim.ids, added, next: sim.next };
+}
+
+/**
+ * Hva linja BLIR, i ord, før brukeren trykker Enter (v6 §5). Regnet på tilstanden
+ * `planShorthand` gir — den samme `applyShorthand` som «Add» bruker.
+ *
+ * Et vanlig lag uten merknader gir NØYAKTIG den gamle linja.
  *
  * @param {object|null} p svaret fra `parseShorthand`
  * @param {object} state
  * @returns {string} HTML
  */
 export function shorthandPreview(p, state = {}) {
-  if (!p) {
-    return `<span class="text-rose-400">Can’t parse this line. Use the examples, or press "+ New layer" and fill in the fields.</span>`;
-  }
-  const isNew = p.rowRequested || Number(p.spacing) > 0 && p.mode === 'bars';
-  if (!isNew) {
-    return `→ ${p.mode === 'bars' ? `${p.count} × Ø${p.dia}` : `Ø${p.dia} c/c ${fmtNumber(p.spacing, 0)}`} · ` +
-      `${p.edge === 'bottom' ? 'Bottom' : 'Top'} · d<sub>c</sub> ${fmtNumber(p.dc, 1)}${p.dcGiven ? '' : ' (derived 🔒)'} · ` +
-      `A<sub>s</sub> ${fmtArea(layerArea(p))} mm²`;
-  }
-  const { dcGiven, dc, rowRequested, ...values } = p;
-  const layers = Array.isArray(state.layers) ? state.layers : [];
-  const id = '__preview__';
-  // Samme startverdi som `store.addLayer` gir (`stackedDc`), så et lag i EGEN rad
-  // sorteres riktig i stakken før `recomputeAutoDc` legger det på plass.
-  const layer = { id, ...values, dc: dcGiven ? dc : stackedDc(state, p.edge, p.dia), dc_auto: !dcGiven };
-  const next = { ...state, layers: [...layers, layer] };
-  const placed = recomputeAutoDc(next);
-  const me = placed.find((l) => l.id === id) || layer;
-  const nextState = { ...next, layers: placed };
+  if (!p) return '';
+  const plan = planShorthand(p, state);
+  if (p.error) return `<span class="text-rose-400">✕ ${plan.errors[0]}</span>`;
+  const q = plan.parsed;
+  const groups = shorthandGroups(q);
+  const added = plan.added;
+  const dcText = (l) => fmtNumber(l.dc, 1);
+  const dcPart = `d<sub>c</sub> ${[...new Set(added.map(dcText))].join(' / ')}${q.dcGiven ? '' : ' (derived 🔒)'}`;
+  const area = groups.reduce((sum, g) => sum + layerArea(g), 0);
+  const tail = (plan.errors.length ? ` · <span class="text-rose-400">✕ ${plan.errors.join('; ')}</span>` : '')
+    + (plan.notes.length ? ` · <span class="text-amber-300">${plan.notes.join('; ')}</span>` : '');
 
-  const parts = [];
-  parts.push(p.mode === 'bars'
-    ? `${p.count} × Ø${p.dia}${Number(p.spacing) > 0 ? ` c/c ${fmtNumber(p.spacing, 0)}` : ''}`
-    : `Ø${p.dia} c/c ${fmtNumber(p.spacing, 0)}`);
-  parts.push(p.edge === 'bottom' ? 'Bottom' : 'Top');
+  const plain = groups.length === 1 && !q.rowRequested && !(Number(groups[0].spacing) > 0 && groups[0].mode === 'bars');
+  if (plain) {
+    const g = groups[0];
+    return `→ ${g.mode === 'bars' ? `${g.count} × Ø${g.dia}` : `Ø${g.dia} c/c ${fmtNumber(g.spacing, 0)}`} · `
+      + `${q.edge === 'bottom' ? 'Bottom' : 'Top'} · ${dcPart} · A<sub>s</sub> ${fmtArea(area)} mm²${tail}`;
+  }
 
-  let warn = '';
-  if (rowRequested && !p.row_with) {
-    warn = `<span class="text-amber-300">no layer on the ${p.edge} edge to share a row with — own row</span>`;
-  } else if (p.row_with) {
-    const problem = rowLinkProblem(me, placed);
-    if (problem) {
-      warn = `<span class="text-amber-300">cannot share a row with ${esc(p.row_with)} (${esc(ROW_PROBLEM_TEXT[problem] || problem)}) — own row</span>`;
-    } else {
-      parts.push(`same row as ${esc(p.row_with)}`);
-      const row = layerRows(placed).find((r) => r.layers.some((l) => l.id === id));
-      if (row && p.mode === 'bars') parts.push(rowPatternText(row, nextState));
-    }
+  const parts = [groups.map((g) => (g.mode === 'bars'
+    ? `${g.count} × Ø${g.dia}${Number(g.spacing) > 0 ? ` c/c ${fmtNumber(g.spacing, 0)}` : ''}${Number(g.y_offset) ? ` o${fmtNumber(g.y_offset, 0)}` : ''}`
+    : `Ø${g.dia} c/c ${fmtNumber(g.spacing, 0)}`)).join(' + ')];
+  parts.push(q.edge === 'bottom' ? 'Bottom' : 'Top');
+  if (q.row_with) parts.push(`same row as ${esc(q.row_with)}`);
+  else if (groups.length > 1) parts.push('one new row');
+  // Mønsteret bare når raden faktisk går opp — «interleaved» om jern som ligger
+  // oppå hverandre ville vært nettopp den stille løgnen vi retter.
+  if (!plan.errors.length && added.length) {
+    const row = layerRows(plan.next.layers).find((r) => r.layers.some((l) => l.id === added[0].id));
+    if (row && row.layers.length > 1 && q.mode === 'bars') parts.push(rowPatternText(row, plan.next));
   }
-  if (p.mode === 'bars' && Number(p.spacing) > 0 && Number(p.y_offset)) {
-    parts.push(`offset ${fmtNumber(p.y_offset, 0)}`);
-  }
-  parts.push(`d<sub>c</sub> ${fmtNumber(me.dc, 1)}${dcGiven ? '' : ' (derived 🔒)'}`);
-  parts.push(`A<sub>s</sub> ${fmtArea(layerArea(p))} mm²`);
-  return `→ ${parts.join(' · ')}${warn ? ` · ${warn}` : ''}`;
+  parts.push(dcPart);
+  parts.push(`A<sub>s</sub> ${fmtArea(area)} mm²`);
+  return `→ ${parts.join(' · ')}${tail}`;
 }
 
 /**
@@ -563,7 +869,7 @@ const ROW_PROBLEM_TEXT = Object.freeze({
   row_with_cycle: 'loop',
   row_with_other_edge: 'other edge',
   row_with_prestress: 'prestressed layer',
-  row_with_mode_mismatch: 'bars and c/c cannot be mixed',
+  row_with_mode_mismatch: 'a bar count and bars per metre cannot share a row',
 });
 
 /**
@@ -3145,22 +3451,23 @@ export function createUI(deps) {
   function addFromShorthand() {
     const field = $('#sh-input');
     if (!field) return;
-    const parsed = parseShorthand(field.value, store.getState());
-    if (!parsed) {
+    const state = store.getState();
+    const parsed = parseShorthand(field.value, state);
+    const plan = planShorthand(parsed, state);
+    // Det forhåndsvisningen viser i rødt, legges ikke inn: «Add» og forhåndsvisningen
+    // er samme plan (`planShorthand` → `applyShorthand`), så de kan ikke være uenige.
+    if (!plan || plan.errors.length) {
       field.classList.add('!border-rose-500');
       setTimeout(() => field.classList.remove('!border-rose-500'), 800);
+      const prev = $('#sh-preview');
+      if (prev && plan) prev.innerHTML = shorthandPreview(parsed, state);
       return;
     }
-    // `rowRequested` er forhåndsvisningens, ikke lagets — det skal ikke inn i tilstanden.
-    const { dcGiven, dc, rowRequested: _asked, ...values } = parsed;
-    const layer = store.addLayer(values);
-    // `store.addLayer` stabler ALLTID det nye laget med `dc_auto: true`
-    // (§3.4) — skrev brukeren en egen `d_c` i korthånden, må den ettersendes
-    // som en eksplisitt `updateLayer`, for DET er handlingen som låser laget
-    // (§3.1: «brukeren skriver en verdi i d_c-feltet»).
-    if (dcGiven) store.updateLayer(layer.id, { dc });
+    applyShorthand(store, plan.parsed);
     shHistory.push(field.value);
     field.value = '';
+    const prev = $('#sh-preview');
+    if (prev) prev.innerHTML = '';
     invalidate();
     render();
     field.focus();
@@ -3223,9 +3530,17 @@ export function createUI(deps) {
     field.addEventListener('input', () => {
       const prev = $('#sh-preview');
       if (!prev) return;
-      if (!field.value.trim()) { prev.innerHTML = ''; return; }
+      // `?` i feltet åpner hjelpen: hurtigtasten er av mens man skriver i et felt,
+      // og det er nettopp her man trenger grammatikken.
+      if (field.value.trim() === '?') {
+        field.value = '';
+        $('#help')?.classList.remove('hidden');
+      }
+      if (!field.value.trim()) { prev.innerHTML = ''; field.classList.remove('!border-rose-500'); return; }
       // `shorthandPreview` på modulnivå: ren, og testbar uten DOM (v6 §5).
       prev.innerHTML = shorthandPreview(parseShorthand(field.value, store.getState()), store.getState());
+      // Rød kant så lenge linja ikke kan legges inn — samme dom som «Add».
+      field.classList.toggle('!border-rose-500', /text-rose-400/.test(prev.innerHTML));
     });
     field.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); addFromShorthand(); }
@@ -4668,14 +4983,13 @@ export function createUI(deps) {
       // `stackedDc`, ikke `suggestedDc`: hjelpeteksten skal vise hva EC2 8.2
       // faktisk gir NESTE lag på kanten (§2.2), ikke bare tallet for et lag
       // uten nabo.
+      // ÉN kort linje (to eksempler og veien til resten); hele grammatikken står i
+      // `?`-hjelpen, som bygges fra `SHORTHAND_HELP`.
       shHint.innerHTML = s.sectionType === 'slab'
-        ? `<span class="font-mono text-slate-400">Ø12 c113 b 31</span> · <span class="font-mono text-slate-400">Ø10/150 t</span> · ` +
-          `<span class="font-mono text-slate-400" title="Leading + puts the layer in the same row as the last layer on that edge">+ Ø10 c113 b</span> same row · ` +
-          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 12), 1)} mm (next in the EC2 8.2 stack) 🔒`
-        : `<span class="font-mono text-slate-400">3Ø20 b 50</span> · <span class="font-mono text-slate-400">2x25 t</span> · ` +
-          `<span class="font-mono text-slate-400" title="Leading + puts the group in the same row as the last layer on that edge; the bars are interleaved automatically">+ 2Ø16 b</span> same row · ` +
-          `<span class="font-mono text-slate-400" title="c200 = bars at c/c 200 mm, centred; o100 shifts the group 100 mm sideways">5Ø16 c200 b</span> c/c · ` +
-          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 20), 1)} mm (next in the EC2 8.2 stack) 🔒`;
+        ? `<span class="font-mono text-slate-400">Ø12 c150 b</span> · <span class="font-mono text-slate-400">+ Ø10 c150 b</span> same row · ` +
+          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 12), 1)} mm 🔒 · <kbd>?</kbd> all shorthand`
+        : `<span class="font-mono text-slate-400">4Ø16 b</span> · <span class="font-mono text-slate-400">+ 3Ø12 b</span> same row · ` +
+          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 20), 1)} mm 🔒 · <kbd>?</kbd> all shorthand`;
     }
 
     const loadSum = $('#load-summary');
@@ -4966,6 +5280,11 @@ export function createUI(deps) {
    * dokumentasjonen ingen test leser, med mindre den er avledet.
    */
   function renderHelp() {
+    const sh = $('#help-shorthand');
+    if (sh) {
+      sh.innerHTML = SHORTHAND_HELP.map((r) => `<tr><td class="whitespace-nowrap align-top font-mono text-sky-300">${esc(r.line)}</td>`
+        + `<td class="text-slate-300">${esc(r.help)}</td></tr>`).join('');
+    }
     const body = $('#help-rows');
     if (!body) return;
     body.innerHTML = shortcutHelpRows().map((r) => {
