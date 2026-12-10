@@ -363,3 +363,15 @@ test('9: ingen ytre rad — figuren tegner ingen lukket omkretsbøyle', () => {
   // Og en gammel rad uten `kind` tegnes som før.
   assert.ok(stirrupGeometry(createStore().getState()));
 });
+
+/* ------------------------------------------------------------------ *
+ * 11. «? all shorthand» kan klikkes
+ * ------------------------------------------------------------------ */
+
+test('11: «? all shorthand» er en knapp som åpner hjelpen', () => {
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  assert.equal((src.match(/<button type="button" data-sh-help[^>]*><kbd>\?<\/kbd> all shorthand<\/button>/g) || []).length, 2);
+  const setup = src.slice(src.indexOf('function setupShorthand'), src.indexOf('function setupShorthand') + 800);
+  assert.match(setup, /closest\?\.\('\[data-sh-help\]'\)/);
+  assert.match(setup, /\$\('#help'\)\?\.classList\.remove\('hidden'\)/);
+});
