@@ -57,7 +57,12 @@ import { derived, thetaFor, sectionPolygon, sectionWidth, sectionHeight, layerSu
 import { derivedMaterials, resolveCreep } from './materials.js';
 import { drawSection, layerLabel } from './section-draw.js';
 import { momentCurvatureSvg, nmDomainSvg, radialUtilisation } from './charts.js';
+import { resolveRows } from './rebar.js';
 import {
+  shearRowsMode,
+  shearRowLines,
+  shearDetailingRows,
+  checkText as checkTextV6,
   DASH,
   EPS_A_LABEL,
   toNum,
@@ -439,12 +444,32 @@ function rebarChapter(state, result, props) {
     summary = [];
   }
   const byId = new Map(summary.map((s) => [s.id, s]));
+  // DELTE RADER (v6 §5): merkes i etiketten, og bjelkelagets egen c/c står med —
+  // `d`-kolonnen er allerede per gruppe. Et lag alene får etiketten som før.
+  const { rows: layerRowList } = resolveRows(layers);
+  const sharedRow = (l) => {
+    const row = layerRowList.find((r) => r.layers.includes(l));
+    return row && row.layers.length > 1 ? row : null;
+  };
+  const labelOf = (l) => {
+    let text = layerLabel(l);
+    if (l.mode !== 'spacing' && Number(l.spacing) > 0) {
+      text += ` c/c ${fmtNumber(Number(l.spacing), 0)}`;
+      if (Number(l.y_offset)) text += `, offset ${fmtNumber(Number(l.y_offset), 0)}`;
+    }
+    const row = sharedRow(l);
+    if (row) {
+      const others = row.layers.filter((o) => o !== l).map((o) => o.id).join(', ');
+      text += ` — same row as ${others}`;
+    }
+    return text;
+  };
 
   const rows = layers.map((l, i) => {
     const s = byId.get(l.id) || {};
     return [
       esc(l.id || `L${i + 1}`),
-      esc(layerLabel(l)),
+      esc(labelOf(l)),
       esc(l.edge === 'top' ? 'Top' : 'Bottom'),
       fmtLength(l.dc, 0),
       fmtArea(s.area),
@@ -744,7 +769,7 @@ function strainTable(fs, atNEd) {
  * payloaden, eller ingen kombinasjon kunne få skjær evaluert) gir én ærlig
  * setning, ikke en tom tabell eller stillhet.
  */
-function shearSection(result) {
+function shearSection(result, state = {}) {
   if (!analysisBlock(result)) return '';
   const combo = shearGoverningCombo(result);
   if (!combo || !combo.shear || !combo.shear.evaluated) {
@@ -786,7 +811,40 @@ function shearSection(result) {
     `above decides whether V_Rd,c (no stirrups needed) or min(V_Rd,s, V_Rd,max) applies. ` +
     `V_Rd,c is reported regardless — it is the number that says whether stirrups were ` +
     `needed at all.</p>`;
-  return `<h4>Shear</h4>${kvTable(rows)}${note}`;
+  return `<h4>Shear</h4>${kvTable(rows)}${shearRowsTable(s, state)}${note}`;
+}
+
+/**
+ * Bøyleradene på papiret (v6 §5): én linje per rad med bidraget til V_Rd,s, og
+ * s_t-kontrollen (pluss minimumet i kraftform ved blandet f_ywk). Tom streng
+ * utenfor radmodus, så et enkelt snitt trykkes som før.
+ */
+function shearRowsTable(s, state) {
+  if (!shearRowsMode(s)) return '';
+  const lines = shearRowLines(s, state?.shear?.stirrups || []);
+  const rows = lines.map((l) => [
+    esc(l.id),
+    esc(l.kindLabel),
+    l.dia === null ? DASH : `Ø${fmtNumber(l.dia, 0)}`,
+    fmtNumber(l.spacing, 0),
+    l.legs === null ? DASH : fmtNumber(l.legs, 0),
+    fmtNumber(l.asw_s, 4),
+    fmtNumber(l.fywd, 1),
+    l.counted ? fmtForceKN(l.V_Rd_s) : `${fmtForceKN(l.V_Rd_s)} (not counted)`,
+    esc(l.statusText),
+  ]);
+  const detailing = shearDetailingRows(s).map((c) => [
+    `${esc(c.label)} [${esc(c.unit)}]`,
+    `${fmtNumber(c.left, c.decimals)} / ${fmtNumber(c.right, c.decimals)} — ${esc(checkTextV6(c.ok))}`,
+  ]);
+  return `<h4>Stirrup rows</h4>` +
+    table(['Row', 'Type', 'Ø', 'c/c [mm]', 'Legs', 'A_sw/s [mm²/mm]', 'f_ywd [MPa]', 'V_Rd,s,i [kN]', 'In V_Rd,s'],
+      rows, { num: [3, 4, 5, 6, 7] }) +
+    kvTable(detailing) +
+    `<p class="note">V_Rd,s = Σ A_sw,i/s_i · z · f_ywd,i · cot θ over the rows counted. A row with ` +
+    `s > s_l,max = 0.75·d (EC2 9.2.2(6)) is left out while another row meets the limit; if none ` +
+    `does, all are counted and the spacing check fails. s_t is the largest distance between ` +
+    `neighbouring legs in the densest series of links (EC2 9.2.2(8)).</p>`;
 }
 
 /**
@@ -993,7 +1051,7 @@ function resultChapter(state, result) {
       xNote +
       atNEdNote +
       radNote +
-      shearSection(result)
+      shearSection(result, state)
   );
 }
 
