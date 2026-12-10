@@ -453,6 +453,22 @@ test('eksempelmenyen: hver fil finnes, og adressen er relativ til modulen', () =
   assert.match(html, /id="doc-examples"/);
 });
 
+test('eksempelmenyen: tittelen har eksemplets mål og sier fra om avvik fra standardverdiene; lista står utenfor Report details', () => {
+  const d = createStore().getState();
+  for (const e of EXAMPLE_FILES) {
+    const st = exampleState(e.file.replace(/\.json$/, ''));
+    assert.ok(e.title.includes(`${st.geometry.b} × ${st.geometry.h}`), `${e.file}: ${e.title}`);
+    const alphaCc = st.concrete.alpha_cc !== d.concrete.alpha_cc;
+    assert.equal(/α_cc = 1\.0/.test(e.title), alphaCc && st.concrete.alpha_cc === 1, e.title);
+    assert.equal(/strain hardening/.test(e.title), st.steel.law === 'elasticplastic' && d.steel.law !== 'elasticplastic', e.title);
+  }
+  const html = readFileSync(here('../index.html'), 'utf8');
+  const sel = html.indexOf('id="doc-examples"');
+  const details = html.indexOf('Report details — project');
+  assert.ok(sel > 0 && sel < html.indexOf('<section id="s-geo"') && sel < details, 'over seksjon 2, ikke i den lukkede boksen');
+  assert.match(html, /<label for="doc-examples"[^>]*>Start from an example:/);
+});
+
 /* ------------------------------------------------------------------ *
  * Slab → bred bjelke
  * ------------------------------------------------------------------ */
