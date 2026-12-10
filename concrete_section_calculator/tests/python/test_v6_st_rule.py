@@ -101,6 +101,27 @@ def test_leg_y_length_mismatch_is_ignored_with_a_reason():
     assert 'outer stirrup row has no usable leg positions' in incomplete['detail']
 
 
+def test_leg_y_mismatch_counts_the_smaller_number_of_legs_in_asw():
+    # Sluttrunden: `legs` og `leg_y` uenige -> A_sw med min(legs, len(leg_y)) bein.
+    # MÅLT før: S2 med legs = 4 og to posisjoner telte fire bein i A_sw/s.
+    p = _ex1()
+    st = p['section']['shear']['stirrups']
+    ref = engine.run(copy.deepcopy(p))['bending']['combinations'][0]['shear']
+    s2 = st[1]
+    legs_before = s2['legs']
+    s2['leg_y'] = s2['leg_y'][:1]
+    sh = engine.run(p)['bending']['combinations'][0]['shear']
+    rows = {row['id']: row for row in sh['rows']}
+    ref_rows = {row['id']: row for row in ref['rows']}
+    assert rows['S2']['asw_s'] == pytest.approx(ref_rows['S2']['asw_s'] / legs_before)
+    # Flere posisjoner enn bein: legs gjelder.
+    s2['leg_y'] = [-1.0, 0.0, 1.0, 2.0, 3.0]
+    engine.reset_cache()
+    sh = engine.run(p)['bending']['combinations'][0]['shear']
+    rows = {row['id']: row for row in sh['rows']}
+    assert rows['S2']['asw_s'] == pytest.approx(ref_rows['S2']['asw_s'])
+
+
 def test_link_only_payload_has_no_outer_and_no_st():
     p = _ex1()
     p['section']['shear']['stirrups'] = [{

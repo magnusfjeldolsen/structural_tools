@@ -839,13 +839,18 @@ def _stirrup_rows(stirrups, sl_max):
         dia = float(st['dia'])
         legs = float(st.get('legs', 2))
         geometry_ok = dia > 0 and legs > 0
-        # Samme uttrykk, samme rekkefølge som den gamle summen — én rad skal gi
-        # bit-identisk `asw_s`.
-        asw_s_i = (legs * math.pi * dia ** 2 / 4.0 / spacing
-                   if spacing > 0 and geometry_ok else 0.0)
-        fywk_i = float(st['fywk']) if st.get('fywk') is not None else fallback_fywk
         leg_y = st.get('leg_y')
         leg_y_mismatch = leg_y is not None and len(leg_y) != int(round(legs))
+        # Er `legs` og `leg_y` uenige, vet vi ikke hvilket tall som er riktig. Da
+        # telles det MINSTE antallet bein i A_sw — den sikre lesningen (sluttrunden).
+        # MÅLT før: legs = 6 med to posisjoner ga A_sw for seks bein. `leg_y` finnes
+        # bare i v6-payloader, så den gamle veien er uendret.
+        legs_asw = min(legs, float(len(leg_y))) if leg_y_mismatch else legs
+        # Samme uttrykk, samme rekkefølge som den gamle summen — én rad skal gi
+        # bit-identisk `asw_s`.
+        asw_s_i = (legs_asw * math.pi * dia ** 2 / 4.0 / spacing
+                   if spacing > 0 and geometry_ok else 0.0)
+        fywk_i = float(st['fywk']) if st.get('fywk') is not None else fallback_fywk
         if not geometry_ok:
             invalid = 'geometry'
         elif not spacing > 0:
@@ -916,8 +921,9 @@ def _stirrup_payload_warnings(stirrups):
             out.append(_warning(
                 'stirrup_row_leg_y_mismatch',
                 f'Stirrup row {rid} gives {n_given} leg positions but has {r["legs"]:g} '
-                'legs. The leg positions are ignored, so the transverse leg spacing '
-                's_t (EC2 9.2.2(8)) cannot be checked.',
+                f'legs. The leg positions are ignored, so the transverse leg spacing '
+                f's_t (EC2 9.2.2(8)) cannot be checked, and A_sw counts only '
+                f'{min(r["legs"], float(n_given)):g} legs (the smaller of the two).',
                 f'row={rid}, len(leg_y)={n_given}, legs={r["legs"]}',
                 severity='warning',
             ))
