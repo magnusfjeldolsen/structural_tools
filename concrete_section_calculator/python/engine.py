@@ -792,6 +792,150 @@ def _shear_asl_d(rebar, h, m_ed, theta_c, warnings_out, combo_id, combo_name):
     return _shear_geometry(rebar, h, theta_c)
 
 
+def _stirrup_rows_mode(stirrups):
+    """Sann når bøylelista skal regnes RAD FOR RAD (v6, sak #102).
+
+    Gamle payloader har høyst én rad og verken `kind` eller `leg_y` — de går den gamle
+    veien under, tegn for tegn, og resultatet får INGEN nye felt (fixturene er beviset).
+    `payload.js` sender `kind`/`leg_y` bare når det er mer enn én rad eller noe avviker
+    fra det enkle tilfellet (v6-spec §2), så denne testen er den samme grensa sett fra
+    motorsiden.
+    """
+    return len(stirrups) > 1 or any(('kind' in st) or ('leg_y' in st) for st in stirrups)
+
+
+def _stirrup_rows(stirrups, sl_max):
+    """Én post per bøylerad: `A_sw/s`, egen `f_ywk`, og om raden TELLES i `V_Rd,s`.
+
+    EC2 9.2.2(6), `s_l,max = 0,75·d·(1 + cot α)`, gjelder avstanden mellom påfølgende
+    bøyler. En rad med `s > s_l,max` står så glissent at en trykkdiagonal kan passere
+    mellom to av dens bøyler uten å krysse den — den bidrar da ikke pålitelig og telles
+    IKKE (v6-spec §3.2), så lenge minst én annen rad oppfyller kravet og bærer.
+
+    Oppfyller INGEN rad kravet, telles alle, og `stirrup_spacing_ok` blir `False`.
+    Det er nøyaktig dagens oppførsel for én rad, som spec-en krever beholdt for at
+    fixturene skal stå, utvidet konsekvent til flere rader: hele bøylesystemet er da
+    feildetaljert, og det er kontrollen (og `all_ok`) som sier det — ikke en
+    `V_Rd,s` som stille faller til null. MÅLT hvorfor regelen trengs: eksempel 1 i
+    spec §7 (1000 × 300, Ø10 c200) har `d = 247,6` og dermed `s_l,max = 185,7 < 200`
+    for ALLE tre radene; uten denne grenen ville tre rader gitt lavere `V_Rd` enn én.
+
+    En rad uten `f_ywk` arver den første radens som har en — samme regel som den gamle
+    veien (`fywk = første ikke-None`).
+    """
+    fallback_fywk = next((float(st['fywk']) for st in stirrups
+                          if st.get('fywk') is not None), None)
+    rows = []
+    for i, st in enumerate(stirrups):
+        spacing = float(st['spacing'])
+        dia = float(st['dia'])
+        legs = float(st.get('legs', 2))
+        # Samme uttrykk, samme rekkefølge som den gamle summen — én rad skal gi
+        # bit-identisk `asw_s`.
+        asw_s_i = legs * math.pi * dia ** 2 / 4.0 / spacing if spacing > 0 else 0.0
+        fywk_i = float(st['fywk']) if st.get('fywk') is not None else fallback_fywk
+        leg_y = st.get('leg_y')
+        rows.append({
+            'id': st.get('id', f'S{i + 1}'),
+            'kind': st.get('kind') or ('outer' if i == 0 else 'inner'),
+            'spacing': spacing,
+            'asw_s': asw_s_i,
+            'fywk': fywk_i,
+            'usable': spacing > 0 and bool(fywk_i),
+            'sl_ok': spacing > 0 and spacing <= sl_max,
+            'leg_y': [float(y) for y in leg_y] if leg_y is not None else None,
+        })
+    usable = [r for r in rows if r['usable']]
+    any_sl_ok = any(r['sl_ok'] for r in usable)
+    for r in rows:
+        r['counted'] = r['usable'] and (r['sl_ok'] or not any_sl_ok)
+    return rows
+
+
+def _stirrup_row_warnings(evaluated_shear, stirrup_spacing_ok, min_sl_max, asw_min_ok):
+    """Advarslene radmodus legger på (v6-spec §3.2): én per rad som er holdt utenfor
+    `V_Rd,s`, ÉN når ingen rad oppfyller `s_l,max` (alle telles, kontrollen feiler), og
+    én når minimumsarmeringen ikke er oppfylt. Samlet over kombinasjonene, slik at en
+    rad som faller ut i ti kombinasjoner gir én linje og ikke ti.
+
+    HVER `False` I MOTOREN BÆRER EN NAVNGITT ADVARSEL (runde 11). Den gamle én-rad-veien
+    har ingen advarsel for `stirrup_spacing_ok`/`asw_min_ok`; den står urørt for at
+    fixturene skal stå, men radmodus er ny og får ordet med seg fra start.
+    """
+    out = []
+    ignored = {}
+    for s in evaluated_shear:
+        for r in s.get('rows') or []:
+            if not r['counted'] and not r['sl_ok'] and r['spacing'] and r['spacing'] > 0:
+                ignored.setdefault(r['id'], (r['spacing'], s['sl_max']))
+                if s['sl_max'] < ignored[r['id']][1]:
+                    ignored[r['id']] = (r['spacing'], s['sl_max'])
+    for row_id, (spacing, sl_max) in ignored.items():
+        out.append(_warning(
+            'stirrup_row_ignored_spacing',
+            f'Stirrup row {row_id} has spacing {spacing:.0f} mm, above s_l,max = '
+            f'{sl_max:.0f} mm (EC2 9.2.2(6)). A compression strut can pass between its '
+            'stirrups, so the row is NOT counted in V_Rd,s. Reduce its spacing to make '
+            'it count.',
+            f'row={row_id}, s={spacing}, sl_max={sl_max}',
+            severity='warning',
+        ))
+    if stirrup_spacing_ok is False and not ignored and min_sl_max is not None:
+        out.append(_warning(
+            'stirrup_spacing_exceeded',
+            f'No stirrup row meets the maximum longitudinal spacing s_l,max = '
+            f'{min_sl_max:.0f} mm (EC2 9.2.2(6)). All rows are counted in V_Rd,s so that '
+            'the capacity can be compared, but the detailing is not acceptable.',
+            f'sl_max={min_sl_max}',
+            severity='warning',
+        ))
+    if asw_min_ok is False:
+        s0 = min(evaluated_shear, key=lambda s: (s['asw_s_fywk'] or 0.0)
+                 - (s['asw_s_fywk_min'] or 0.0))
+        out.append(_warning(
+            'asw_min_not_met',
+            'The shear reinforcement is below the minimum of EC2 9.2.2(5): '
+            f'sum(A_sw/s · f_ywk) = {s0["asw_s_fywk"]:.1f} N/mm < 0.08·sqrt(f_ck)·b_w = '
+            f'{s0["asw_s_fywk_min"]:.1f} N/mm (rows not counted in V_Rd,s are not counted '
+            'here either).',
+            f'asw_s_fywk={s0["asw_s_fywk"]}, asw_s_fywk_min={s0["asw_s_fywk_min"]}',
+            severity='error',
+        ))
+    return out
+
+
+def _stirrup_st_actual(rows):
+    """Største tverravstand mellom nabobein i ÉN bøyleserie (EC2 9.2.2(8)), eller `None`.
+
+    «In a series of shear links» — bein som står i SAMME snitt langs bjelken. Rader med
+    lik senteravstand antas å stå i de samme snittene (vanlig detaljering), og beina
+    deres slås sammen, slik v6-spec §3.2 sier. Rader med ULIK senteravstand gjør det
+    ikke: med ytre c150 og binder c300 har annenhver serie bare de ytre beina. Den
+    SIKRE lesningen er derfor den tetteste serien: beina til radene med minst
+    senteravstand, og bare de. Har den serien færre enn to bein (en enslig binder med
+    minst c/c), tas neste senteravstand med, osv. — det finnes alltid en serie med
+    minst de beina.
+
+    Bare TELLENDE rader er med: en rad som er holdt utenfor `V_Rd,s` (9.2.2(6)) er ikke
+    skjærarmering i denne beregningen og kan ikke tette et tverrgap heller.
+
+    `None` når en tellende rad mangler `leg_y` (ingenting å måle fra) eller når det
+    ikke finnes to bein.
+    """
+    counted = [r for r in rows if r['counted']]
+    if not counted or any(r['leg_y'] is None for r in counted):
+        return None
+    legs = []
+    for spacing in sorted({r['spacing'] for r in counted}):
+        legs.extend(y for r in counted if r['spacing'] == spacing for y in r['leg_y'])
+        if len(set(legs)) >= 2:
+            break
+    ys = sorted(set(legs))
+    if len(ys) < 2:
+        return None
+    return max(y2 - y1 for y1, y2 in zip(ys, ys[1:]))
+
+
 def _shear_result(combo, rebar, h, shear_ctx, warnings_out):
     """Skjærkapasitet for ÉN kombinasjon (plan §4.2), eller `None` uten skjærdata.
 
@@ -802,7 +946,20 @@ def _shear_result(combo, rebar, h, shear_ctx, warnings_out):
     """
     if shear_ctx is None:
         return None
+    out = _shear_result_core(combo, rebar, h, shear_ctx, warnings_out)
+    stirrups = shear_ctx['cfg'].get('stirrups') or []
+    if _stirrup_rows_mode(stirrups):
+        # De nye feltene finnes BARE i radmodus, slik at en gammel payload gir et svar
+        # som er tegn for tegn det samme som før (fixturene). `setdefault`: kjernen har
+        # allerede fylt dem ut der den kunne regne.
+        out.setdefault('rows', None)
+        out.setdefault('st_actual', None)
+        out.setdefault('asw_s_fywk', None)
+        out.setdefault('asw_s_fywk_min', None)
+    return out
 
+
+def _shear_result_core(combo, rebar, h, shear_ctx, warnings_out):
     m_ed = combo['M_Ed']
     n_ed = combo['N_Ed']
     theta_c = combo['theta']
@@ -837,6 +994,7 @@ def _shear_result(combo, rebar, h, shear_ctx, warnings_out):
     z_factor = float(cfg.get('z_factor', 0.9))
     z = z_factor * d
     stirrups = cfg.get('stirrups') or []
+    rows_mode = _stirrup_rows_mode(stirrups)
 
     fck = shear_ctx['fck']
     fcd = shear_ctx['fcd']
@@ -862,10 +1020,33 @@ def _shear_result(combo, rebar, h, shear_ctx, warnings_out):
         if fywk is None and st.get('fywk') is not None:
             fywk = float(st['fywk'])
 
-    rho_w_min = (0.08 * math.sqrt(fck) / fywk) if fywk else None
-    asw_s_min = (rho_w_min * bw) if rho_w_min is not None else None
     sl_max = 0.75 * d
     st_max = min(0.75 * d, 600.0)
+
+    rows = None
+    extra = {}
+    if rows_mode:
+        # RAD FOR RAD (v6-spec §3.2). `asw_s` er summen av de TELLENDE radene — det er
+        # tallet `V_Rd,s` bygger på, slik feltet alltid har betydd. Med blandet `f_ywk`
+        # rapporteres `asw_s_min` (og `asw_s_required`) med den LAVESTE `f_ywk`: et
+        # tall uttrykt i én stålkvalitet må bruke den svakeste for ikke å love for mye.
+        # Selve minimumskontrollen gjøres kraftekvivalent på `asw_s_fywk` under.
+        rows = _stirrup_rows(stirrups, sl_max)
+        counted = [r for r in rows if r['counted']]
+        asw_s = sum(r['asw_s'] for r in counted)
+        fywk = min((r['fywk'] for r in counted), default=None)
+        # EC2 9.2.2(5) kraftekvivalent: Σ (A_sw,i/s_i)·f_ywk,i ≥ 0,08·√f_ck·b_w. Med én
+        # `f_ywk` er det nøyaktig `ρ_w ≥ ρ_w,min`, bare multiplisert med `f_ywk` på begge
+        # sider; med blandet er det den eneste formen som ikke favoriserer noen rad.
+        extra['asw_s_fywk'] = sum(r['asw_s'] * r['fywk'] for r in counted)
+        # `None` uten noen `f_ywk` i det hele tatt — samme svar som `asw_s_min` har da.
+        extra['asw_s_fywk_min'] = (
+            (0.08 * math.sqrt(fck) * bw) if any(r['fywk'] for r in rows) else None
+        )
+        extra['st_actual'] = _stirrup_st_actual(rows)
+
+    rho_w_min = (0.08 * math.sqrt(fck) / fywk) if fywk else None
+    asw_s_min = (rho_w_min * bw) if rho_w_min is not None else None
 
     # `structuralcodes` sine skjærfunksjoner KAN kaste — `VRdmax`/`Asw_max` sin
     # `alpha_cw` avviser `sigma_cp = NEd/Ac > fcd` (EC2 6.2.3(3), trykkspenningen kan
@@ -880,10 +1061,22 @@ def _shear_result(combo, rebar, h, shear_ctx, warnings_out):
         ))
         if stirrups and fywk:
             fywd = fywk / gamma_s
-            v_rd_s = float(ec2_2004.VRds(
-                Asw=asw_s, s=1.0, z=z, theta=strut_deg, fyk=fywk, alpha=90.0,
-                gamma_s=gamma_s,
-            ))
+            if rows_mode:
+                # V_Rd,s = Σ_i (A_sw,i/s_i)·z·f_ywd,i·cot θ — hver rad med SIN `f_ywk`
+                # (EC2 6.8 er lineær i A_sw·f_ywd, så summen er eksakt). Ikke-tellende
+                # rader får 0, ikke `None`: de står i tabellen med bidrag null.
+                v_rd_s = 0.0
+                for r in rows:
+                    r['V_Rd_s'] = (float(ec2_2004.VRds(
+                        Asw=r['asw_s'], s=1.0, z=z, theta=strut_deg, fyk=r['fywk'],
+                        alpha=90.0, gamma_s=gamma_s,
+                    )) if r['counted'] else 0.0)
+                    v_rd_s += r['V_Rd_s']
+            else:
+                v_rd_s = float(ec2_2004.VRds(
+                    Asw=asw_s, s=1.0, z=z, theta=strut_deg, fyk=fywk, alpha=90.0,
+                    gamma_s=gamma_s,
+                ))
             v_rd_max = float(ec2_2004.VRdmax(
                 bw=bw, z=z, fck=fck, theta=strut_deg, NEd=ned_shear, Ac=ac, fcd=fcd,
                 alpha=90.0,
@@ -913,7 +1106,7 @@ def _shear_result(combo, rebar, h, shear_ctx, warnings_out):
         w['combo'] = combo['id']
         w['combo_name'] = combo['name']
         warnings_out.append(w)
-        return {
+        out = {
             'evaluated': False, 'V_Ed': _num(v_ed),
             'V_Rd': None, 'V_Rd_c': None, 'V_Rd_s': None, 'V_Rd_max': None,
             'governing_mode': None, 'utilisation': None,
@@ -921,13 +1114,18 @@ def _shear_result(combo, rebar, h, shear_ctx, warnings_out):
             'asw_s': _num(asw_s), 'asw_s_min': _num(asw_s_min), 'asw_s_required': None,
             'sl_max': _num(sl_max), 'st_max': _num(st_max),
         }
+        if rows_mode:
+            for r in rows:
+                r['V_Rd_s'] = None
+            out.update(_rows_public(rows, gamma_s, extra))
+        return out
 
     if v_rd:
         utilisation = v_ed / v_rd
     else:
         utilisation = 0.0 if not v_ed else None
 
-    return {
+    out = {
         'evaluated': True,
         'V_Ed': _num(v_ed),
         'V_Rd': _num(v_rd),
@@ -945,6 +1143,36 @@ def _shear_result(combo, rebar, h, shear_ctx, warnings_out):
         'asw_s_required': _num(asw_s_required),
         'sl_max': _num(sl_max),
         'st_max': _num(st_max),
+    }
+    if rows_mode:
+        out.update(_rows_public(rows, gamma_s, extra))
+    return out
+
+
+def _rows_public(rows, gamma_s, extra):
+    """De nye skjærfeltene i radmodus (v6-spec §3.2), klare for JSON.
+
+    `rows[i]`: `{id, kind, asw_s, fywd, V_Rd_s, spacing, sl_ok, counted}`. `V_Rd_s` er
+    radens bidrag (0 for en rad som ikke telles, `None` når kapasiteten ikke lot seg
+    regne). `asw_s_fywk`/`asw_s_fywk_min` [N/mm] er minimumskontrollen i kraftform.
+    """
+    public = []
+    for r in rows:
+        public.append({
+            'id': r['id'],
+            'kind': r['kind'],
+            'asw_s': _num(r['asw_s']),
+            'fywd': _num(r['fywk'] / gamma_s) if r['fywk'] else None,
+            'V_Rd_s': _num(r.get('V_Rd_s')),
+            'spacing': _num(r['spacing']),
+            'sl_ok': bool(r['sl_ok']),
+            'counted': bool(r['counted']),
+        })
+    return {
+        'rows': public,
+        'st_actual': _num(extra['st_actual']),
+        'asw_s_fywk': _num(extra['asw_s_fywk']),
+        'asw_s_fywk_min': _num(extra['asw_s_fywk_min']),
     }
 
 
@@ -1985,16 +2213,59 @@ def _run_inner(payload, progress, t0):
                 'effective depth d from'
             )
 
+    rows_mode = bool(stirrups_cfg) and _stirrup_rows_mode(stirrups_cfg)
+    # `s_t,max`-kontrollen (9.2.2(8)) finnes bare når payloaden bærer beinposisjoner.
+    # Uten `leg_y` (gammel payload) regnes det som før — ingen ny nøkkel i `checks`.
+    has_leg_y = rows_mode and any(st.get('leg_y') is not None for st in stirrups_cfg)
+    stirrup_transverse_spacing_ok = None
     if stirrups_cfg and evaluated_shear:
-        asw_s_min_ref = evaluated_shear[0]['asw_s_min']
-        asw_min_ok = bool(asw_s_min_ref is None or evaluated_shear[0]['asw_s'] >= asw_s_min_ref)
+        if rows_mode:
+            # Kraftekvivalent (v6-spec §3.2) og PER KOMBINASJON: hvilke rader som telles
+            # avhenger av `s_l,max = 0,75·d`, og `d` følger momentets fortegn.
+            asw_min_ok = all(
+                s['asw_s_fywk_min'] is None or s['asw_s_fywk'] >= s['asw_s_fywk_min']
+                for s in evaluated_shear
+            )
+        else:
+            asw_s_min_ref = evaluated_shear[0]['asw_s_min']
+            asw_min_ok = bool(asw_s_min_ref is None
+                              or evaluated_shear[0]['asw_s'] >= asw_s_min_ref)
         min_sl_max = min(
             (s['sl_max'] for s in evaluated_shear if s['sl_max'] is not None), default=None,
         )
+        # Samme predikat i radmodus: sann når HVER rad oppfyller s_l,max, altså når minst
+        # én gjør det og ingen er holdt utenfor (v6-spec §3.2).
         stirrup_spacing_ok = bool(
             min_sl_max is None
             or all(float(st['spacing']) <= min_sl_max for st in stirrups_cfg)
         )
+        if rows_mode:
+            warnings_out.extend(_stirrup_row_warnings(evaluated_shear, stirrup_spacing_ok,
+                                                      min_sl_max, asw_min_ok))
+        if has_leg_y:
+            st_pairs = [(s['st_actual'], s['st_max']) for s in evaluated_shear]
+            if any(a is None for a, _m in st_pairs):
+                stirrup_transverse_spacing_ok = None
+                null_reasons['stirrup_transverse_spacing_ok'] = (
+                    'the transverse leg spacing could not be measured: a stirrup row '
+                    'that counts in V_Rd,s has no leg positions, or there are fewer '
+                    'than two legs'
+                )
+            else:
+                worst = max(st_pairs, key=lambda p: p[0] - p[1])
+                stirrup_transverse_spacing_ok = all(a <= m for a, m in st_pairs)
+                if not stirrup_transverse_spacing_ok:
+                    warnings_out.append(_warning(
+                        'stirrup_transverse_spacing_exceeded',
+                        f'The largest transverse spacing between stirrup legs in one '
+                        f'series is {worst[0]:.0f} mm, above s_t,max = {worst[1]:.0f} mm '
+                        '(EC2 9.2.2(8)). Add inner stirrup legs or links so that no two '
+                        'neighbouring legs are further apart. Rows with a larger '
+                        'spacing than the densest row are not in every series and do '
+                        'not close the gap.',
+                        f'st_actual={worst[0]}, st_max={worst[1]}',
+                        severity='warning',
+                    ))
     elif not stirrups_cfg and geom is not None and any(
             (c['shear'].get('V_Ed') or 0.0) > 0.0
             for c in combo_results if c['checked'] and c.get('shear')):
@@ -2046,6 +2317,11 @@ def _run_inner(payload, progress, t0):
             'no load combination with a shear force could be evaluated, so the minimum '
             'shear reinforcement could not be compared against anything'
         )
+        if has_leg_y:
+            null_reasons['stirrup_transverse_spacing_ok'] = (
+                'no load combination with a shear force could be evaluated, so d and '
+                's_t,max are unknown'
+            )
     else:
         # EC2 6.2.1(4)/9.3.2: unntatt uten skjærarmering (plan §4.4) — plata er nettopp
         # dette tilfellet, og skal ikke feile bare fordi den ikke har bøyler.
@@ -2070,6 +2346,10 @@ def _run_inner(payload, progress, t0):
         'asw_min_ok': asw_min_ok,
         'stirrup_spacing_ok': stirrup_spacing_ok,
     }
+    if has_leg_y:
+        # BARE med beinposisjoner i payloaden (v6-spec §3.2): en gammel payload skal ha
+        # nøyaktig de samme nøklene som før. Treverdig som de to over.
+        checks['stirrup_transverse_spacing_ok'] = stirrup_transverse_spacing_ok
     if sls_unavailable == 'prestress':
         checks['sls_ok'] = None
         null_reasons['sls_ok'] = (

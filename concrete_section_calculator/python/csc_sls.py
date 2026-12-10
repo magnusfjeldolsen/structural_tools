@@ -427,6 +427,57 @@ def _sls_layer_spacing(layer):
     area = float(layer['area'])
     return 1000.0 * math.pi * phi * phi / (4.0 * area)
 
+def _sls_row_spacing(members):
+    """`s` for EN DELT RAD (v6-spec §3.3/§4): lagene som bærer samme `row`.
+
+    Punktjern: største nabogap i de SAMMENSLÅTTE posisjonene. MÅLT hvorfor det ikke er
+    «maks per lag»: Ø16 c200 + Ø12 c200 flettet i samme rad ligger c100, men hvert lag
+    for seg har gap 200 — og 200 vs 100 kan bytte gren i `s_r,max` (terskel
+    `5(c + Ø/2)`, ~240 mm for c = 45). Gapet i radens faktiske plassering er det
+    jernene i betongen ser.
+
+    Stripe (plate): posisjonene finnes ikke i payloaden. To striper med LIK
+    senteravstand forskyves `s/2` (v6-spec §4) og ligger da eksakt `s/2` fra hverandre.
+    Alt annet (ulik `s`, tre eller flere striper) har en fletting payloaden ikke sier
+    noe om; da brukes den MINSTE enkeltavstanden, som er en øvre grense for største gap
+    (å legge til jern kan bare minske et gap) — konservativt, aldri tettere enn
+    virkeligheten. Blandet punktjern/stripe i én rad: hvert lag for seg, som før.
+    """
+    if all(l['kind'] == 'bars' for l in members):
+        ys = sorted(float(bar['y']) for l in members for bar in l['bars'])
+        if len(ys) < 2:
+            return [None]
+        return [max(y2 - y1 for y1, y2 in zip(ys, ys[1:]))]
+    if all(l['kind'] != 'bars' for l in members):
+        own = [_sls_layer_spacing(l) for l in members]
+        if len(own) == 2 and abs(own[0] - own[1]) <= 1e-9 * max(own):
+            return [own[0] / 2.0]
+        return [min(own)]
+    return [_sls_layer_spacing(l) for l in members]
+
+def _sls_zone_spacings(layers):
+    """Senteravstandene `s` kan velges blant: én per lag uten `row` (uendret), én per
+    delt rad (`_sls_row_spacing`). Rekkefølge og innhold for lag uten `row` er nøyaktig
+    som før, så gamle payloader gir samme `s` tegn for tegn."""
+    rows = {}
+    raw = []
+    for layer in layers:
+        row = layer.get('row')
+        if row is None:
+            raw.append(_sls_layer_spacing(layer))
+        elif row not in rows:
+            rows[row] = [layer]
+            raw.append(('row', row))
+        else:
+            rows[row].append(layer)
+    out = []
+    for item in raw:
+        if isinstance(item, tuple):
+            out.extend(_sls_row_spacing(rows[item[1]]))
+        else:
+            out.append(item)
+    return [v for v in out if v is not None]
+
 def _sls_edge_face_z(z, h, tie_face_z):
     """Hvilken KANT et armeringslag hoerer til: den det er NAERMEST.
 
@@ -552,8 +603,7 @@ def _sls_crack_edge(rebar, state, b, h, x, face_z, own_tension, tension_ids,
     groups = [g for layer in zone_tension_layers for g in _sls_bar_groups(layer)]
     phi_eq = (sum(n * p * p for n, p in groups) / sum(n * p for n, p in groups))
 
-    spacings = [v for v in (_sls_layer_spacing(l) for l in zone_tension_layers)
-                if v is not None]
+    spacings = _sls_zone_spacings(zone_tension_layers)
     if not spacings:
         return None, 'no_bar_spacing'
     s = max(spacings)
