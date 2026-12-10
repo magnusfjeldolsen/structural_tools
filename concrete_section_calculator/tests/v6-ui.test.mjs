@@ -220,7 +220,7 @@ test('korthånd: kollisjon sies med tall; samme c/c uten o forskyves s/2 når de
   assert.match(shorthandPreview(p, st), /offset 100 mm \(auto\), interleaved/);
   // Med en eksplisitt o0-lignende kollisjon som IKKE kan forskyves bort (annen c/c):
   const bad = planShorthand(parseShorthand(`+${id} 4Ø12 c210 b`, st), st);
-  assert.match(bad.errors.join(' '), new RegExp(`collides with ${id}: Ø12 \\(L\\d+\\) and Ø16 \\(${id}\\) overlap by 9\\.0 mm, `
+  assert.match(bad.errors.join(' '), new RegExp(`collides with ${id}: Ø12 \\(new\\) and Ø16 \\(${id}\\) overlap by 9\\.0 mm, `
     + 'EC2 8\\.2\\(2\\) needs 21\\.0 mm \\(4 neighbouring pairs too close\\) — add an offset, e\\.g\\. o105'));
   assert.doesNotMatch(shorthandPreview(parseShorthand(`+${id} 4Ø12 c210 b`, st), st), /interleaved|at c\/c/);
   // 5 + 5 på c/c 200 i en 1000-bjelke: forskyvningen ville lagt jern utenfor bøylen —
@@ -570,11 +570,12 @@ test('eksempelmenyen: tittelen har eksemplets mål og sier fra om avvik fra stan
 
 test('«Calculate as wide beam»: plata blir en bjelke med samme jernposisjoner og en ytre bøyle', () => {
   const s = createStore();
+  s.patch('geometry', { h: 500 }); // en bjelke brukeren har endret — den urørte teller ikke
   s.setSectionType?.('slab');
   if (s.getState().sectionType !== 'slab') return; // storen uten typebytte-API: dekket av store-testene
   const before = drawSection(s.getState());
   assert.ok(before.length > 0);
-  // Standardbjelka ble parkert ved typebyttet: storen nekter uten samtykke (UI-et spør).
+  // Bjelka ble parkert ved typebyttet: storen nekter uten samtykke (UI-et spør).
   const refused = s.convertSlabToWideBeam();
   assert.deepEqual(refused, { converted: false, reason: 'parked_beam_exists' });
   assert.equal(s.getState().sectionType, 'slab', 'ingenting endret');

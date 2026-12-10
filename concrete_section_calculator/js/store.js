@@ -328,6 +328,26 @@ function detachFromRow(layers, id) {
   });
 }
 
+/**
+ * Er den parkerte bjelken nøyaktig standardbjelken, slik `defaultState()` lager den?
+ * Id-ene ses bort fra (løpenumrene kan ha gått), og `dc` regnes med tilstandens
+ * egne EC2 8.2-parametere, som er felles for snittene.
+ */
+function isUntouchedDefaultBeam(beam, s = {}) {
+  const d = defaultState();
+  const fresh = captureSection({ ...d, spacing: s.spacing || d.spacing });
+  fresh.layers = recomputeAutoDc({ ...d, spacing: s.spacing || d.spacing });
+  const strip = (sec) => JSON.stringify({
+    geometry: sec.geometry,
+    cover: sec.cover,
+    cover_side: sec.cover_side,
+    layers: (sec.layers || []).map(({ id: _id, ...l }) => l),
+    stirrups: ((sec.shear || {}).stirrups || []).map(({ id: _id, ...st }) => st),
+    shear: { ...(sec.shear || {}), stirrups: undefined },
+  });
+  return strip(captureSection(beam)) === strip(fresh);
+}
+
 /** `stash` med begge halvdelene kopiert — se `captureSection`. */
 function cloneStash(stash) {
   const src = stash || {};
@@ -1011,9 +1031,16 @@ export function createStore(initial) {
       return state;
     },
 
-    /** Finnes det en parkert bjelke som «Regn som bred bjelke» ville erstattet? */
+    /**
+     * Finnes det en parkert bjelke som «Regn som bred bjelke» ville erstattet?
+     *
+     * En URØRT standardbjelke teller ikke (sluttrunden): den ble parkert bare fordi
+     * brukeren startet på «Beam» og byttet til «Slab», og «Replace earlier beam?»
+     * spurte da om en bjelke brukeren aldri hadde laget.
+     */
     hasParkedBeam() {
-      return Boolean((state.stash || {}).beam);
+      const beam = (state.stash || {}).beam;
+      return Boolean(beam) && !isUntouchedDefaultBeam(beam, state);
     },
 
     /**
@@ -1048,7 +1075,7 @@ export function createStore(initial) {
      */
     convertSlabToWideBeam({ overwriteParkedBeam = false } = {}) {
       if (state.sectionType !== 'slab') return { converted: false, reason: 'not_slab' };
-      const parkedBeam = Boolean((state.stash || {}).beam);
+      const parkedBeam = store.hasParkedBeam();
       if (parkedBeam && !overwriteParkedBeam) {
         return { converted: false, reason: 'parked_beam_exists' };
       }
@@ -1065,7 +1092,9 @@ export function createStore(initial) {
         const shared = Boolean(row && row.layers.length > 1);
         const s = Number(l.spacing);
         const dia = Number(l.dia);
-        const count = Math.max(1, Math.round(SLAB_WIDTH / s));
+        // `ceil`, ikke `round` (sluttrunden): arealet skal aldri gå NED. MÅLT før: c300
+        // ga round(3,33) = 3 jern, −10 % armering uten annet enn en linje i kvitteringen.
+        const count = Math.max(1, Math.ceil(SLAB_WIDTH / s - 1e-9));
         const fits = (count - 1) * s / 2 + dia / 2 <= SLAB_WIDTH / 2 - coverSide - stDia + 1e-9;
         const keepCc = !shared && fits;
         const out = { ...l, mode: 'bars', count };
@@ -1094,6 +1123,9 @@ export function createStore(initial) {
       // `validate()` bruker), rundet ned til 25 mm og høyst 200.
       const d = derived(state).d_eff;
       const slMax = Number.isFinite(d) && d > 0 ? 0.75 * d : null;
+      // Hvorfor Ø og c/c ble som de ble — kvitteringen skal forklare valget, ikke
+      // bare oppgi det (sluttrunden).
+      const why = { dia_reason: 'default', asw_s: null, asw_s_min: null, d: Number.isFinite(d) ? d : null };
       if (slMax !== null) {
         const sp = Math.max(25, Math.min(200, Math.floor(slMax / 25) * 25));
         // ρ_w,min (9.2.2(5)): neste standarddiameter til A_sw/s rekker.
@@ -1105,6 +1137,10 @@ export function createStore(initial) {
           dia = cand;
           if (!(Number(stirrup.legs) * barArea(dia) / sp < need)) break;
         }
+        why.dia_reason = dia === stDia ? 'default' : 'rho_w_min';
+        why.asw_s_min = need;
+        why.asw_s = Number(stirrup.legs) * barArea(dia) / sp;
+        why.default_dia = stDia;
         stirrup = { ...stirrup, spacing: sp, dia };
         state = cloneState({ ...state, shear: { ...state.shear, stirrups: [stirrup] } });
         applyAutoDc();
@@ -1123,7 +1159,10 @@ export function createStore(initial) {
         converted: true,
         replacedParkedBeam: parkedBeam,
         layers: summary,
-        stirrup: { id: stirrup.id, dia: stirrup.dia, spacing: stirrup.spacing, sl_max: slMax },
+        stirrup: {
+          id: stirrup.id, dia: stirrup.dia, spacing: stirrup.spacing, sl_max: slMax, legs: stirrup.legs,
+          ...why, asw_s: Number(stirrup.legs) * barArea(stirrup.dia) / Number(stirrup.spacing),
+        },
       };
     },
 
@@ -1347,9 +1386,12 @@ export function createStore(initial) {
       // Løpenumrene leses av ID-ENE, og lagene/bøylene TELLES OGSÅ I STASHET:
       // en fil med bjelken L1–L5 parkert og én plate aktiv ville ellers gitt
       // `L2` til neste lag, og «L2» ville betydd to ulike lag i samme økt.
-      layerSeq = Math.max(layerSeq, maxSeq(allLayers(state), 'L'));
-      comboSeq = Math.max(comboSeq, maxSeq(state.combos, 'C'));
-      stirrupSeq = Math.max(stirrupSeq, maxSeq(allStirrups(state), 'S'));
+      // ETTER EN LASTET FIL fortsetter løpenumrene fra fila (sluttrunden), ikke fra
+      // økten: fila erstatter alt, så ingen gammel id kan bety noe lenger. MÅLT før: en
+      // økt som hadde vært oppe i L12 ga L13 som neste lag i et eksempel med L1–L3.
+      layerSeq = maxSeq(allLayers(state), 'L');
+      comboSeq = maxSeq(state.combos, 'C');
+      stirrupSeq = maxSeq(allStirrups(state), 'S');
       notify();
       return state;
     },

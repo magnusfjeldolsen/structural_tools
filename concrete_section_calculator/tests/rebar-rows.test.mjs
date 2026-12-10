@@ -512,6 +512,8 @@ test('store: lag som bytter kant forlater raden; kopi blir egen rad', () => {
 
 test('store: plate → bred bjelke — alene i rad beholder c/c, delt rad flettes automatisk', () => {
   const store = createStore();
+  // En bjelke brukeren HAR endret (sluttrunden: en urørt standardbjelke teller ikke).
+  store.patch('geometry', { b: 350 });
   store.setSectionType('slab');
   const l1 = store.getState().layers[0];
   store.updateLayer(l1.id, { dia: 16 });
@@ -519,7 +521,7 @@ test('store: plate → bred bjelke — alene i rad beholder c/c, delt rad flette
   store.addLayer({ dia: 10, edge: 'top' });
   const slab = store.getState();
   const topBefore = barPositions(slab.layers[2], barGeometry(slab), barPlacementOpts(slab)).map((p) => p.y);
-  // Standardtilstanden har en parkert bjelke: den erstattes bare med eksplisitt flagg.
+  // Den parkerte bjelken erstattes bare med eksplisitt flagg.
   assert.equal(store.hasParkedBeam(), true);
   assert.deepEqual(store.convertSlabToWideBeam(), { converted: false, reason: 'parked_beam_exists' });
   assert.equal(store.getState().sectionType, 'slab', 'ingenting endret uten flagget');
@@ -562,7 +564,7 @@ test('store: plate → bred bjelke gir INGEN valideringsfeil for c100/c150/c200 
       const errors = validate(s).filter((m) => m.severity === 'error').map((m) => m.code);
       assert.deepEqual(errors, [], `h = ${h}, c${sp}: ${errors}`);
       const l = r.layers[0];
-      assert.equal(l.count, Math.round(1000 / sp));
+      assert.equal(l.count, Math.ceil(1000 / sp));
       assert.equal(l.area_before, before);
       // c/c beholdes bare når rutenettet får plass innenfor bøylen (c200), ellers auto.
       assert.equal(l.placement, sp === 200 ? 'cc' : 'auto', `h = ${h}, c${sp}`);

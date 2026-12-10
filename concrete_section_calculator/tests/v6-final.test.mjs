@@ -15,7 +15,9 @@ import {
 import { barGeometry, validate } from '../js/section.js';
 import { fromDocument } from '../js/serialize.js';
 import { createStore } from '../js/store.js';
-import { applyShorthand, parseShorthand, planShorthand, shorthandPreview, validationDetail } from '../js/ui.js';
+import {
+  applyShorthand, parseShorthand, planShorthand, shorthandPreview, validationDetail, wideBeamSummary,
+} from '../js/ui.js';
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const json = (p) => JSON.parse(readFileSync(here(p), 'utf8'));
@@ -225,4 +227,82 @@ test('1: duplikat av et platelag i en bjelke blir n jern, ikke et nytt platelag;
   assert.equal(parseShorthand('Ø12 c150 b', slab.getState()).mode, 'spacing');
   const dup = slab.duplicateLayer(slab.getState().layers[0].id);
   assert.equal(dup.mode, 'spacing');
+});
+
+/* ------------------------------------------------------------------ *
+ * 4. Plate → bred bjelke
+ * ------------------------------------------------------------------ */
+
+test('4: ceil(1000/s) — arealet går aldri ned; kvitteringen sier økningen og hvorfor bøyla', () => {
+  const s = createStore();
+  s.setSectionType('slab');
+  s.updateLayer(s.getState().layers[0].id, { spacing: 300 });
+  const res = s.convertSlabToWideBeam();
+  assert.equal(res.converted, true, 'urørt standardbjelke: ingen spørsmål');
+  assert.equal(res.replacedParkedBeam, false);
+  const l = res.layers[0];
+  assert.equal(l.count, 4);
+  assert.ok(l.area_after >= l.area_before);
+  const text = wideBeamSummary(res);
+  assert.match(text, /A_s \+20 %/);
+  assert.match(text, /outer stirrup Ø\d+ c\/c \d+ \(c\/c \d+ (= s_l,max = 0\.75·d = \d+ mm rounded down to 25 mm|is the maximum used)/);
+  assert.match(text, /ρ_w,min/);
+});
+
+test('4: hasParkedBeam er usann for en urørt standardbjelke, sann for en bjelke brukeren har endret', () => {
+  const a = createStore();
+  a.setSectionType('slab');
+  assert.equal(a.hasParkedBeam(), false);
+  const b = createStore();
+  b.updateLayer('L1', { count: 4 });
+  b.setSectionType('slab');
+  assert.equal(b.hasParkedBeam(), true);
+  assert.deepEqual(b.convertSlabToWideBeam(), { converted: false, reason: 'parked_beam_exists' });
+});
+
+test('4: UI-teksten — «Keep the earlier beam (cancel)», og kvitteringen nulles ved dokument og typebytte', () => {
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  assert.match(src, />Keep the earlier beam \(cancel\)</);
+  assert.ok(!/>Keep it</.test(src));
+  const apply = src.slice(src.indexOf('function applyDocument'), src.indexOf('async function loadJsonFile'));
+  assert.match(apply, /conversionNote = ''/);
+  assert.match(apply, /invalidate\(\)/);
+  const seg = src.slice(src.indexOf("renderSegment('#type-seg'"), src.indexOf("renderSegment('#type-seg'") + 600);
+  assert.match(seg, /conversionNote = ''/);
+});
+
+/* ------------------------------------------------------------------ *
+ * 5. Gamle resultater etter lasting
+ * ------------------------------------------------------------------ */
+
+test('5: main.js forkaster et svar når payloaden er endret mens motoren regnet', () => {
+  const src = readFileSync(here('../js/main.js'), 'utf8');
+  assert.match(src, /const sentJson = JSON\.stringify\(payload\)/);
+  assert.match(src, /if \(current !== sentJson\) \{\s*ui\.render\(\);\s*return null;/);
+  // Og en lastet fil nuller resultatet i storen.
+  const s = createStore();
+  s.setResult({ ok: true });
+  s.replaceState(exampleState('ex3-mixed-fywk'));
+  assert.equal(s.getState().result, null);
+});
+
+/* ------------------------------------------------------------------ *
+ * 10. Id-tellere og kollisjonsmeldingen
+ * ------------------------------------------------------------------ */
+
+test('10: etter et lastet dokument fortsetter id-ene fra dokumentet, ikke fra økten', () => {
+  const s = createStore();
+  for (let i = 0; i < 10; i++) s.addLayer({ dia: 12, count: 2, edge: 'top' });
+  for (let i = 0; i < 4; i++) s.addStirrup({ kind: 'link', dia: 8, legs: 1 });
+  s.replaceState(exampleState('ex2-beam-interleaved-and-link'));
+  assert.equal(s.addLayer({ dia: 12, count: 2, edge: 'top' }).id, 'L4');
+  assert.equal(s.addStirrup({ kind: 'link', dia: 8, legs: 1 }).id, 'S3');
+});
+
+test('10: «+ 20Ø20 b» sier at 20 jern ikke får plass, ikke at en gruppe kolliderer med seg selv', () => {
+  const st = createStore().getState();
+  const plan = planShorthand(parseShorthand('+ 20Ø20 b', st), st);
+  const txt = plan.errors.join(' ');
+  assert.match(txt, /20 bars do not fit: (clear distance|the bars overlap by) [\d.]+ mm &lt; 21\.0 mm/);
+  assert.ok(!/collides/.test(txt), txt);
 });
