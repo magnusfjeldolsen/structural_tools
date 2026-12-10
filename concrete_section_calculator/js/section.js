@@ -834,6 +834,20 @@ export function validate(state = {}) {
       }
     });
 
+    // s_l,max MED FLERE RADER (v6 §3.2) — samme regel som motorens `_stirrup_rows`:
+    // en rad «kan telle» når s > 0 og f_ywk er satt, og den oppfyller kravet når
+    // 0 < s ≤ 0,75·d (α = 90° er det eneste som slippes gjennom, se
+    // `stirrup_alpha_unsupported`, så 1 + cot α = 1). Oppfyller minst én rad kravet,
+    // holder motoren de andre utenfor V_Rd,s og regner videre — da er det en
+    // ADVARSEL her, ikke en sperre. Oppfyller ingen rad det, telles alle og
+    // kontrollen feiler: da er det den samme blokkerende feilen som for én rad.
+    // `d` er skjemaets estimat over (motorens skjær-`d` finnes først etter en kjøring);
+    // for et feltmoment er det samme arealvektede dybde av strekklagene.
+    const multiRow = stirrups.length > 1;
+    const slOk = (st) => num(st.spacing) > 0 && num(st.spacing) <= slMax;
+    const anyRowQualifies = multiRow
+      && stirrups.some((st) => num(st.spacing) > 0 && num(st.fywk) > 0 && slOk(st));
+
     stirrups.forEach((st, i) => {
       // FØRST: en senteravstand som ikke er positiv er ikke et skjevt tall, det
       // er ingen bøylerad. Motoren hopper over raden (`engine.py`, bøyleløkka),
@@ -854,7 +868,13 @@ export function validate(state = {}) {
           )
         );
       }
-      if (hasTensionDepth && num(st.spacing) > slMax) {
+      if (hasTensionDepth && num(st.spacing) > slMax && anyRowQualifies) {
+        out.push(issue('stirrup_row_spacing_ignored', 'warning',
+          `Bøyle ${st.id || i + 1}: senteravstand ${st.spacing} mm overskrider `
+            + `s_l,max = 0,75·d = ${slMax.toFixed(1)} mm (EC2 9.2.2(6)). Raden regnes IKKE med i `
+            + 'V_Rd,s — en trykkdiagonal kan passere mellom bøylene; de andre radene bærer.',
+          `shear.stirrups.${i}.spacing`));
+      } else if (hasTensionDepth && num(st.spacing) > slMax) {
         out.push(
           issue(
             'stirrup_spacing_exceeds_max',
