@@ -435,3 +435,12 @@ test('12: rapportpuss — d_c med én desimal, ingen løs «V», engelske liknin
   const html2 = plain(buildReportHtml(exampleState('ex2-beam-interleaved-and-link'), fixture('ex2-beam-interleaved-and-link')));
   assert.match(html2, /Closed stirrups carry ≥ 0\.5·V_Ed \(EC2 9\.2\.2\(4\)\): V_Rd,s,closed [\d.]+ kN \/ 0\.5·V_Ed [\d.]+ kN/);
 });
+
+test('5: Ctrl+Space virker også når en nedtrekksliste har fokus (fangstfasen)', () => {
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  const i = src.indexOf("if (!(e.target && e.target.tagName === 'SELECT')) return;");
+  assert.ok(i > 0);
+  const block = src.slice(i, i + 500);
+  assert.match(block, /shortcutFor\(e, \{ inField: true \}\)/);
+  assert.match(src.slice(i, i + 700), /\}, true\);/);
+});

@@ -5805,6 +5805,24 @@ export function createUI(deps) {
       if (run) run(hit);
     });
 
+    // EN NEDTREKKSLISTE MED FOKUS (sluttrunden): Chrome lar `<select>` ta mellomrom selv
+    // (lista åpnes), også med Ctrl, før hendelsen når `document`. MÅLT før: velg et
+    // eksempel i «Examples», trykk Ctrl+Space — ingenting ble regnet. Her fanges
+    // hurtigtastene MED modifikator i fangstfasen, før lista får tasten. Bare de: en
+    // tast uten modifikator er listas egen (piltaster, bokstavsøk).
+    window.addEventListener('keydown', (e) => {
+      if (cadOverlay.isOpen()) return;
+      if (!(e.target && e.target.tagName === 'SELECT')) return;
+      if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
+      const hit = shortcutFor(e, { inField: true });
+      if (!hit) return;
+      e.preventDefault();
+      e.stopPropagation();
+      hideKeyTips();
+      const run = ACTIONS[hit.action];
+      if (run) run(hit);
+    }, true);
+
     document.addEventListener('keyup', (e) => {
       if (e.key === 'Alt' || !e.altKey) hideKeyTips();
     });
