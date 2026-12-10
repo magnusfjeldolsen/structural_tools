@@ -936,7 +936,7 @@ const V6_LOCATED_CODES = new Set([
   'row_with_mode_mismatch', 'row_bars_too_close', 'row_bars_outside_stirrup',
   'stirrup_kind_invalid', 'stirrup_legs_invalid', 'stirrup_leg_y_invalid',
   'stirrup_row_spacing_ignored', 'stirrup_legs_too_close', 'stirrup_leg_without_bar',
-  'spacing_layer_in_beam',
+  'spacing_layer_in_beam', 'stirrup_fywk_too_high', 'stirrup_fywk_out_of_range',
 ]);
 
 /** « (layer L2)» / « (stirrup row S2)» for en v6-kode, ellers tom streng. HTML-escapet. */
@@ -1018,6 +1018,14 @@ export function validationDetail(issue, state = {}) {
     case 'stirrup_row_spacing_ignored': {
       const v = nums(/(\d+(?:\.\d+)?) mm/g);
       return v.length >= 2 ? `s = ${fmtNumber(v[0], 0)} mm > s_l,max = 0.75·d = ${fmtNumber(v[1], 1)} mm (EC2 9.2.2(6))` : '';
+    }
+    case 'stirrup_fywk_too_high':
+    case 'stirrup_fywk_out_of_range': {
+      const v = nums(/f_ywk = (\d+(?:\.\d+)?) MPa/g);
+      if (!v.length) return '';
+      return issue.code === 'stirrup_fywk_too_high'
+        ? `f_ywk = ${fmtNumber(v[0], 0)} MPa > 600 MPa`
+        : `f_ywk = ${fmtNumber(v[0], 0)} MPa < 400 MPa`;
     }
     case 'stirrup_legs_too_close': {
       const v = nums(/(-?\d+(?:\.\d+)?) mm/g);
@@ -3751,7 +3759,11 @@ export function createUI(deps) {
       } else {
         const outerAt = list.findIndex((st, i) => stirrupKind(st, i) === 'outer');
         const ref = list[outerAt >= 0 ? outerAt : 0];
-        store.addStirrup({ dia: ref.dia, spacing: ref.spacing, fywk: ref.fywk, legs: 2 });
+        // f_ywk kopieres bare når den er innenfor 400–600 MPa (sluttrunden): en ny rad
+        // skal ikke arve en feil. Ellers velger `createStirrup` (stålets f_yk eller 500).
+        const f = Number(ref.fywk);
+        const fywk = f >= 400 && f <= 600 ? { fywk: f } : {};
+        store.addStirrup({ dia: ref.dia, spacing: ref.spacing, ...fywk, legs: 2 });
       }
       invalidate();
       render();

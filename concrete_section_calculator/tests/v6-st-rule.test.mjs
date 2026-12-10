@@ -132,7 +132,8 @@ test('f_ywk utenfor 400–600 MPa er en ADVARSEL (EC2 3.2.2(3)), enkel og flerra
   assert.equal(w.length, 1);
   assert.equal(w[0].severity, 'warning');
   assert.equal(w[0].field, 'shear.stirrups.1.fywk');
+  // Over 600 er en FEIL (sluttrunden, egen test i v6-final.test.mjs).
   const one = createStore();
   one.updateStirrup('S1', { fywk: 700 });
-  assert.ok(validate(one.getState()).some((m) => m.code === 'stirrup_fywk_out_of_range'));
+  assert.ok(validate(one.getState()).some((m) => m.code === 'stirrup_fywk_too_high' && m.severity === 'error'));
 });
