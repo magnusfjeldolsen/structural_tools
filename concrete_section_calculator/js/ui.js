@@ -846,11 +846,16 @@ export function validationWhere(issue, state = {}) {
  * Eksemplene i `examples/` (v6, sak #102), med en tittel en ingeniør kjenner igjen.
  * Filnavnene er kontrakten; innholdet kan endres uten at lista gjør det.
  */
+// Alle fire avviker fra standardverdiene på samme måte (α_cc = 1,0 og stål med
+// fastning, `elasticplastic`); det skal stå i tittelen, ellers tror brukeren at
+// resultatet er det skjemaet gir for samme snitt. `v6-ui.test.mjs` sjekker tittelen
+// mot fila (mål og avvik), så den ikke blir stående hvis eksemplet endres.
+const EXAMPLE_DEVIATION = ' (α_cc = 1.0, steel with strain hardening)';
 export const EXAMPLE_FILES = Object.freeze([
-  { file: 'ex1-wide-beam-two-groups.json', title: 'Wide beam 1000 × 300 — Ø16 + Ø12 in one row, outer + 2 inner stirrups' },
-  { file: 'ex2-beam-interleaved-and-link.json', title: 'Beam 400 × 600 — Ø25 + Ø16 interleaved, stirrup + link' },
-  { file: 'ex3-mixed-fywk.json', title: 'Beam 400 × 600 — two stirrup rows with different f_ywk' },
-  { file: 'ex4-reference-single-group.json', title: 'Reference — wide beam, one bar group, one stirrup' },
+  { file: 'ex1-wide-beam-two-groups.json', title: `Wide beam 1000 × 350 — Ø16 + Ø12 in one row, outer + 2 inner stirrups${EXAMPLE_DEVIATION}` },
+  { file: 'ex2-beam-interleaved-and-link.json', title: `Beam 400 × 600 — Ø25 + Ø16 interleaved, stirrup + link${EXAMPLE_DEVIATION}` },
+  { file: 'ex3-mixed-fywk.json', title: `Beam 400 × 600 — two stirrup rows with different f_ywk${EXAMPLE_DEVIATION}` },
+  { file: 'ex4-reference-single-group.json', title: `Wide beam 1000 × 350 — reference: one bar group, one stirrup${EXAMPLE_DEVIATION}` },
 ]);
 
 /**
@@ -3897,10 +3902,24 @@ export function createUI(deps) {
   }
 
   async function loadExample(file) {
+    const msg = $('#doc-examples-msg');
+    if (msg) msg.textContent = '';
+    // Egen melding for at fila ikke kunne HENTES: «document not recognised» sa at
+    // fila var feil, når det var nettet (eller en 404) som sviktet.
+    const fail = (why) => { if (msg) msg.textContent = `Could not load the example “${file}”: ${why}. Nothing was changed.`; };
+    let res;
+    try {
+      res = await fetch(exampleUrl(file));
+    } catch {
+      fail('no connection to the server');
+      return;
+    }
+    if (!res.ok) {
+      fail(res.status === 404 ? 'file not found (404)' : `server answered ${res.status}`);
+      return;
+    }
     let parsed;
     try {
-      const res = await fetch(exampleUrl(file));
-      if (!res.ok) throw new Error(String(res.status));
       parsed = await res.json();
     } catch {
       renderDocNotes([{ code: 'document_not_recognised', severity: 'error', field: file }]);

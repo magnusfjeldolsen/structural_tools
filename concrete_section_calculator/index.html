@@ -461,6 +461,20 @@
   </section>
 
   <!-- ═══════════════ 2 GEOMETRI ═══════════════ -->
+  <!-- Eksempler (v6, sak #102): lastes som en fil fra `examples/`, samme vei som
+       «Load JSON». Valgene fylles fra `EXAMPLE_FILES` i ui.js — én liste.
+       HER, rett over seksjon 2, og ikke inne i den lukkede «Report details»: der
+       fant ingen dem. Ikke i topplinja heller — den er målt til 0 px overflyt ved
+       390 px, og en nedtrekksliste til ville ødelagt det. -->
+  <div class="flex flex-wrap items-center gap-2 px-1 text-xs">
+    <label for="doc-examples" class="text-slate-300">Start from an example:</label>
+    <select id="doc-examples" class="!w-auto max-w-full !py-1 text-xs"
+            title="Load a worked example (replaces the current input)">
+      <option value="">Choose an example…</option>
+    </select>
+    <span id="doc-examples-msg" class="text-rose-300" role="status" aria-live="polite"></span>
+  </div>
+
   <section id="s-geo" class="rounded-xl border border-slate-700 bg-slate-800/60">
     <div class="flex items-baseline gap-3 px-5 pt-4 pb-2">
       <span class="sec-h">2 · Geometry</span>
@@ -785,12 +799,6 @@
         <button type="button" id="doc-save-json" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600">⬇ Save JSON</button>
         <button type="button" id="doc-load-json" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600">⬆ Load JSON</button>
         <input type="file" id="doc-load-input" accept=".json" class="hidden">
-        <!-- Eksempler (v6, sak #102): lastes som en fil fra `examples/`, samme vei som
-             «Load JSON». Valgene fylles fra `EXAMPLE_FILES` i ui.js — én liste. -->
-        <select id="doc-examples" class="!w-auto !py-1 text-xs" aria-label="Load an example"
-                title="Load a worked example (replaces the current input)">
-          <option value="">Examples…</option>
-        </select>
         <span class="text-slate-500">Save or load the whole setup — geometry, materials, reinforcement and load combinations — as a file. «Share» in the top bar puts the same setup in a link.</span>
       </div>
       <!-- RESERVEVEIEN FOR «Share», og INGEN annen vei.
