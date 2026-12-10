@@ -86,12 +86,12 @@ def _base(b, h, rebar, stirrups, m_ed, v_ed):
 
 
 def payload_ex1():
-    """1000 × 300: UK Ø16 c200 (dc 53) + Ø12 c200 (dc 51) i rad `L1`, OK 5Ø12 auto,
+    """1000 × 350: UK Ø16 c200 (dc 53) + Ø12 c200 (dc 51) i rad `L1`, OK 5Ø12 auto,
     ytre + to indre Ø10 c200. Beina: ytre ±460, indre snappet til Ø12 i ±300/±100."""
     rebar = [
-        _layer('L1', 16.0, [-400.0, -200.0, 0.0, 200.0, 400.0], -97.0, row='L1'),
-        _layer('L2', 12.0, [-300.0, -100.0, 100.0, 300.0], -99.0, row='L1'),
-        _layer('L3', 12.0, [-449.0, -224.5, 0.0, 224.5, 449.0], 99.0),
+        _layer('L1', 16.0, [-400.0, -200.0, 0.0, 200.0, 400.0], -122.0, row='L1'),
+        _layer('L2', 12.0, [-300.0, -100.0, 100.0, 300.0], -124.0, row='L1'),
+        _layer('L3', 12.0, [-449.0, -224.5, 0.0, 224.5, 449.0], 124.0),
     ]
     stirrups = [
         {'id': 'S1', 'dia': 10.0, 'spacing': 200.0, 'legs': 2, 'fywk': 500.0,
@@ -101,19 +101,20 @@ def payload_ex1():
         {'id': 'S3', 'dia': 10.0, 'spacing': 200.0, 'legs': 2, 'fywk': 500.0,
          'alpha': 90.0, 'kind': 'inner', 'leg_y': [100.0, 300.0]},
     ]
-    return _base(1000.0, 300.0, rebar, stirrups, -80e6, 150e3)
+    return _base(1000.0, 350.0, rebar, stirrups, -140e6, 210e3)
 
 
 def payload_ex4():
-    """Referansen: eksempel 1 med bare Ø16-gruppa og én bøylerad — GAMMEL form, uten
-    `row`, `kind` og `leg_y`, slik `payload.js` sender et enkelt snitt i dag."""
+    """Referansen: eksempel 1 med bare Ø16-gruppa og én bøylerad Ø12 c200 — GAMMEL
+    form, uten `row`, `kind` og `leg_y`, slik `payload.js` sender et enkelt snitt i dag.
+    Bøyle-Ø 12 gir dc 55 (Ø16) og 53 (Ø12 i OK)."""
     rebar = [
-        _layer('L1', 16.0, [-400.0, -200.0, 0.0, 200.0, 400.0], -97.0),
-        _layer('L3', 12.0, [-449.0, -224.5, 0.0, 224.5, 449.0], 99.0),
+        _layer('L1', 16.0, [-400.0, -200.0, 0.0, 200.0, 400.0], -120.0),
+        _layer('L3', 12.0, [-447.0, -223.5, 0.0, 223.5, 447.0], 122.0),
     ]
-    stirrups = [{'id': 'S1', 'dia': 10.0, 'spacing': 200.0, 'legs': 2, 'fywk': 500.0,
+    stirrups = [{'id': 'S1', 'dia': 12.0, 'spacing': 200.0, 'legs': 2, 'fywk': 500.0,
                  'alpha': 90.0}]
-    return _base(1000.0, 300.0, rebar, stirrups, -80e6, 150e3)
+    return _base(1000.0, 350.0, rebar, stirrups, -100e6, 100e3)
 
 
 def payload_ex2():
@@ -131,7 +132,7 @@ def payload_ex2():
         {'id': 'S2', 'dia': 8.0, 'spacing': 300.0, 'legs': 1, 'fywk': 500.0,
          'alpha': 90.0, 'kind': 'link', 'leg_y': [0.0]},
     ]
-    return _base(400.0, 600.0, rebar, stirrups, -300e6, 300e3)
+    return _base(400.0, 600.0, rebar, stirrups, -380e6, 200e3)
 
 
 def payload_ex3():
@@ -148,7 +149,7 @@ def payload_ex3():
         {'id': 'S2', 'dia': 8.0, 'spacing': 250.0, 'legs': 2, 'fywk': 400.0,
          'alpha': 90.0, 'kind': 'inner', 'leg_y': [-70.25, 70.25]},
     ]
-    return _base(400.0, 600.0, rebar, stirrups, -300e6, 300e3)
+    return _base(400.0, 600.0, rebar, stirrups, -380e6, 300e3)
 
 
 PAYLOADS = {'ex1': payload_ex1, 'ex2': payload_ex2, 'ex3': payload_ex3, 'ex4': payload_ex4}
@@ -186,7 +187,7 @@ def test_engine_matches_hand_calc(name):
     result = engine.run(PAYLOADS[name]())
     assert result['ok'] is True
 
-    # Bøyning: to grupper i samme rad med ULIK d (eks. 1: 247 og 249; eks. 2/3: 542,5 og
+    # Bøyning: to grupper i samme rad med ULIK d (eks. 1: 297 og 299; eks. 2/3: 542,5 og
     # 547) — parabel-rektangel begge steder, likt mot likt.
     assert near(abs(result['bending']['M_Rd']), hand['M_Rd']), (
         result['bending']['M_Rd'], hand['M_Rd'])
@@ -224,7 +225,7 @@ def test_two_groups_in_one_row_keep_their_own_depth():
     engine.reset_cache()
     flat = payload_ex1()
     for bar in flat['section']['rebar'][1]['bars']:
-        bar['z'] = -97.0
+        bar['z'] = -122.0
     one_d = engine.run(flat)
     assert abs(real['bending']['M_Rd']) > abs(one_d['bending']['M_Rd'])
     assert near(abs(real['bending']['M_Rd']), HAND_RESULTS['ex1']['M_Rd'], rel=1e-3)
@@ -243,9 +244,21 @@ def test_reference_example_old_payload_has_no_new_fields():
     codes = {w['code'] for w in result['warnings']}
     assert not codes & {'stirrup_row_ignored_spacing', 'stirrup_spacing_exceeded',
                         'stirrup_transverse_spacing_exceeded'}
-    # Dagens oppførsel for én rad: telles selv om s = 200 > s_l,max = 185,25.
-    assert result['checks']['stirrup_spacing_ok'] is False
+    # Eksemplet er gyldig detaljert: s = 200 ≤ s_l,max = 0,75·295 = 221,25.
+    assert result['checks']['stirrup_spacing_ok'] is True
     assert near(sh['V_Rd_s'], HAND_RESULTS['ex4']['V_Rd_s'])
+
+
+def test_single_row_old_form_is_counted_even_when_sl_max_fails():
+    """Dagens oppførsel for én rad, uendret: raden telles i V_Rd,s selv om
+    s = 250 > s_l,max = 221,25 — det er kontrollen som feiler, ikke kapasiteten."""
+    p = payload_ex4()
+    p['section']['shear']['stirrups'][0]['spacing'] = 250.0
+    result = engine.run(p)
+    sh = _shear(result)
+    assert result['checks']['stirrup_spacing_ok'] is False
+    expected = HAND_RESULTS['ex4']['V_Rd_s'] * 200.0 / 250.0
+    assert near(sh['V_Rd_s'], expected)
 
 
 def test_single_row_in_new_form_gives_bit_identical_numbers():
@@ -254,14 +267,14 @@ def test_single_row_in_new_form_gives_bit_identical_numbers():
     old = _shear(engine.run(payload_ex4()))
     engine.reset_cache()
     p = payload_ex4()
-    p['section']['shear']['stirrups'][0].update({'kind': 'outer', 'leg_y': [-460.0, 460.0]})
+    p['section']['shear']['stirrups'][0].update({'kind': 'outer', 'leg_y': [-459.0, 459.0]})
     new = engine.run(p)
     sh = _shear(new)
     for key, value in old.items():
         assert sh[key] == value, key
     assert sh['rows'][0]['counted'] is True
     assert sh['rows'][0]['V_Rd_s'] == old['V_Rd_s']
-    assert sh['st_actual'] == 920.0
+    assert sh['st_actual'] == 918.0
     assert new['checks']['stirrup_transverse_spacing_ok'] is False
 
 
@@ -299,10 +312,13 @@ def test_a_row_above_sl_max_is_not_counted_when_another_row_carries():
 
 
 def test_when_no_row_meets_sl_max_all_rows_count_and_the_check_fails():
-    """Eksempel 1 som spesifisert: d = 247,6 ⇒ s_l,max = 185,7 < 200 for ALLE rader.
-    Da telles alle (som én rad i dag), `stirrup_spacing_ok` er `False`, og en navngitt
-    advarsel sier hvorfor."""
-    result = engine.run(payload_ex1())
+    """Eksempel 1 med alle rader c250: d = 297,6 ⇒ s_l,max = 223,2 < 250 for ALLE rader
+    (slik eksempel 1 var med h = 300 og c200). Da telles alle (som én rad i dag),
+    `stirrup_spacing_ok` er `False`, og en navngitt advarsel sier hvorfor."""
+    p = payload_ex1()
+    for st in p['section']['shear']['stirrups']:
+        st['spacing'] = 250.0
+    result = engine.run(p)
     sh = _shear(result)
     assert all(r['counted'] and not r['sl_ok'] for r in sh['rows'])
     assert result['checks']['stirrup_spacing_ok'] is False
@@ -402,7 +418,7 @@ def _with_sls(p):
     p['sls'] = copy.deepcopy(src['sls'])
     p['loads']['combinations'].append({
         'id': 'C2', 'name': 'Quasi-permanent 1', 'type': 'quasi_permanent',
-        'N_Ed': 0.0, 'M_Ed': -50e6, 'theta': 0.0, 'V_Ed': 0.0,
+        'N_Ed': 0.0, 'M_Ed': -90e6, 'theta': 0.0, 'V_Ed': 0.0,
     })
     return p
 

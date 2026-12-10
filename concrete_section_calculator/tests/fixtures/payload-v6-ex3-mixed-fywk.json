@@ -1,0 +1,161 @@
+{
+  "schema": 1,
+  "analysis": "bending",
+  "section": {
+    "type": "beam",
+    "b": 400,
+    "h": 600,
+    "concrete": {
+      "fck": 30,
+      "gamma_c": 1.5,
+      "alpha_cc": 1,
+      "law": "parabolarectangle"
+    },
+    "steel": {
+      "fyk": 500,
+      "Es": 200000,
+      "ftk": 540,
+      "k": 1.08,
+      "epsuk": 0.075,
+      "gamma_eps": 0.9,
+      "gamma_s": 1.15,
+      "law": "elasticplastic"
+    },
+    "rebar": [
+      {
+        "id": "L1",
+        "kind": "bars",
+        "area": 1472.6215563702156,
+        "row": "L1",
+        "bars": [
+          {
+            "y": -140.5,
+            "z": -240.5,
+            "dia": 25
+          },
+          {
+            "y": 0,
+            "z": -240.5,
+            "dia": 25
+          },
+          {
+            "y": 140.5,
+            "z": -240.5,
+            "dia": 25
+          }
+        ]
+      },
+      {
+        "id": "L2",
+        "kind": "bars",
+        "area": 402.1238596594935,
+        "row": "L1",
+        "bars": [
+          {
+            "y": -70.25,
+            "z": -245,
+            "dia": 16
+          },
+          {
+            "y": 70.25,
+            "z": -245,
+            "dia": 16
+          }
+        ]
+      },
+      {
+        "id": "L3",
+        "kind": "bars",
+        "area": 628.3185307179587,
+        "bars": [
+          {
+            "y": -143,
+            "z": -193,
+            "dia": 20
+          },
+          {
+            "y": 143,
+            "z": -193,
+            "dia": 20
+          }
+        ]
+      }
+    ],
+    "shear": {
+      "strut_angle_deg": 45,
+      "z_factor": 0.9,
+      "stirrups": [
+        {
+          "id": "S1",
+          "dia": 12,
+          "spacing": 150,
+          "legs": 2,
+          "fywk": 500,
+          "alpha": 90,
+          "kind": "outer",
+          "leg_y": [
+            -159,
+            159
+          ]
+        },
+        {
+          "id": "S2",
+          "dia": 8,
+          "spacing": 250,
+          "legs": 2,
+          "fywk": 400,
+          "alpha": 90,
+          "kind": "inner",
+          "leg_y": [
+            -70.25,
+            70.25
+          ]
+        }
+      ]
+    }
+  },
+  "loads": {
+    "combinations": [
+      {
+        "id": "C1",
+        "name": "ULS 1",
+        "type": "uls",
+        "N_Ed": 0,
+        "M_Ed": -380000000,
+        "V_Ed": 300000,
+        "theta": 0
+      },
+      {
+        "id": "C2",
+        "name": "Quasi-permanent 2",
+        "type": "quasi_permanent",
+        "N_Ed": 0,
+        "M_Ed": -190000000,
+        "V_Ed": 0,
+        "theta": 0
+      }
+    ],
+    "active": "C1"
+  },
+  "options": {
+    "theta": 0,
+    "integrator": "marin",
+    "subtract_bar_area": false,
+    "complete_domain": true,
+    "mc_pre_yield": 10,
+    "mc_post_yield": 10,
+    "mc_chi": null
+  },
+  "sls": {
+    "phi_ef": 2.2818069760399267,
+    "exposure_class": "XC3",
+    "w_max": 0.3,
+    "w_max_source": "class",
+    "w_max_reason": null,
+    "assume_cracked": false,
+    "sigma_c_char_factor": 0.6,
+    "sigma_c_qp_factor": 0.45,
+    "sigma_s_char_factor": 0.8,
+    "sigma_c_char_required": false
+  }
+}

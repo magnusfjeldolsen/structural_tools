@@ -5,8 +5,9 @@ KJOERES MED REN CPython, UTEN aa importere motoren, numpy eller structuralcodes:
 
     python concrete_section_calculator/docs/bar-groups-hand-calc.py
 
-Tallene er fasiten `tests/python/test_bar_groups.py` sammenlikner motoren mot (krav:
-innen 0,5 %). Skriptet regner jernkoordinatene SELV fra plasseringsreglene i v6-spec
+Tallene er fasiten `tests/python/test_bar_groups.py` og
+`tests/python/test_v6_examples_end_to_end.py` (appens egen payload) sammenlikner
+motoren mot (krav: innen 0,5 %). Skriptet regner jernkoordinatene SELV fra plasseringsreglene i v6-spec
 §1.1 (cover + boeyle + O/2, c/c sentrert, auto-fletting), mens testen skriver de samme
 koordinatene inn som tall -- testen kontrollerer at de to er like, saa en feil i den
 ene ikke stille blir fasit for den andre.
@@ -80,9 +81,12 @@ def example_geometry():
     """Jern [(y, z, dia, lag)] og boeylerader for de fire eksemplene."""
     ex = {}
 
-    # --- Eksempel 1: 1000 x 300, UK O16 c200 (5) + O12 c200 (4) i SAMME rad, OK 5O12,
+    # --- Eksempel 1: 1000 x 350, UK O16 c200 (5) + O12 c200 (4) i SAMME rad, OK 5O12,
     #     ytre O10 c200 + 2 indre O10 c200 (6 bein). Boeyle-O i dc: 10 (stoerste lukkede).
-    b, h, st = 1000.0, 300.0, 10.0
+    #     h = 350 og ikke 300 (som spec-en foerst sa): med h = 300 er d = 247,6 og
+    #     s_l,max = 0,75 d = 185,7 < 200, saa ALLE boeyleradene bryter 9.2.2(6) og appen
+    #     nekter aa regne. Med h = 350 er s_l,max ca. 223 mm.
+    b, h, st = 1000.0, 350.0, 10.0
     z16 = -h / 2 + COVER + st + 16 / 2          # dc = 53
     z12b = -h / 2 + COVER + st + 12 / 2         # dc = 51: annen d enn O16 i samme rad
     z12t = h / 2 - (COVER + st + 12 / 2)
@@ -100,13 +104,29 @@ def example_geometry():
         {'id': 'S3', 'kind': 'inner', 'dia': 10.0, 's': 200.0, 'legs': 2, 'fywk': 500.0,
          'leg_y': [100.0, 300.0]},
     ]
+    # Lastene er valgt til 60-90 % utnyttelse (M_Rd ca. 183 kNm, V_Rd ca. 274 kN), saa
+    # eksemplet viser meningsfulle tall; de inngaar ikke i kapasitetene under.
     ex['ex1'] = {'b': b, 'h': h, 'bars': bars, 'rows': rows,
-                 'M_Ed': -80e6, 'V_Ed': 150e3}
+                 'M_Ed': -140e6, 'V_Ed': 210e3}
 
-    # --- Eksempel 4: referanse -- eksempel 1 med bare O16-gruppa og bare ytre boeyle.
-    bars4 = [x for x in bars if x[3] != 'L2']
-    ex['ex4'] = {'b': b, 'h': h, 'bars': bars4, 'rows': rows[:1],
-                 'M_Ed': -80e6, 'V_Ed': 150e3}
+    # --- Eksempel 4: referanse -- eksempel 1 med bare O16-gruppa og EN ytre boeyle,
+    #     O12 c200 (to bein). O12 og ikke O10: 2 bein O10 c200 over b = 1000 gir
+    #     A_sw/s = 0,785 < 0,08 sqrt(30)/500 * 1000 = 0,876 (9.2.2(5)); O12 gir 1,131.
+    #     Boeyle-O 12 flytter alle jern 2 mm inn (dc 55 for O16, 53 for O12 i OK).
+    #     NB: to bein i +-459 gir s_t = 918 > s_t,max = 221 (9.2.2(8)). Skriptet sier
+    #     det (s_t ... False), men verken validate() eller motoren kontrollerer s_t for
+    #     EN rad med to bein (oppfoerselen fra foer v6, som eksemplet er referanse for).
+    st4 = 12.0
+    z16_4 = -h / 2 + COVER + st4 + 16 / 2
+    z12t_4 = h / 2 - (COVER + st4 + 12 / 2)
+    bars4 = ([(y, z16_4, 16.0, 'L1') for y in cc_positions(5, 200.0)]
+             + [(y, z12t_4, 12.0, 'L3') for y in auto_positions(5, b / 2 - COVER - st4 - 6)])
+    outer4 = b / 2 - COVER - st4 / 2            # 459
+    rows4 = [{'id': 'S1', 'kind': 'outer', 'dia': 12.0, 's': 200.0, 'legs': 2,
+              'fywk': 500.0, 'leg_y': [-outer4, outer4]}]
+    # M_Rd ca. 131 kNm, V_Rd = V_Rd,s ca. 131 kN.
+    ex['ex4'] = {'b': b, 'h': h, 'bars': bars4, 'rows': rows4,
+                 'M_Ed': -100e6, 'V_Ed': 100e3}
 
     # --- Eksempel 2: 400 x 600, UK 3O25 + 2O16 samme rad (auto, 25-16-25-16-25), andre
     #     rad 2O20; ytre O10 c150 + binder O8 c300 (1 bein). Binderen teller ikke i dc.
@@ -116,7 +136,7 @@ def example_geometry():
                         'fywk': 500.0},
                        {'id': 'S2', 'kind': 'link', 'dia': 8.0, 's': 300.0, 'legs': 1,
                         'fywk': 500.0}],
-                      link_legs=[0.0])
+                      link_legs=[0.0], m_ed=-380e6, v_ed=200e3)
 
     # --- Eksempel 3: geometri som eksempel 2 (spec-en gir ingen), ytre O12 c150 (500)
     #     + indre O8 c250 (400). Boeyle-O i dc og sideveis: 12.
@@ -126,11 +146,11 @@ def example_geometry():
                         'fywk': 500.0},
                        {'id': 'S2', 'kind': 'inner', 'dia': 8.0, 's': 250.0, 'legs': 2,
                         'fywk': 400.0}],
-                      link_legs=None)
+                      link_legs=None, m_ed=-380e6, v_ed=300e3)
     return ex
 
 
-def _ex23(b, h, st, rows, link_legs):
+def _ex23(b, h, st, rows, link_legs, m_ed, v_ed):
     edge = COVER + st                           # radens ytterkant fra UK
     z25 = -h / 2 + edge + 12.5
     z16 = -h / 2 + edge + 8.0
@@ -153,7 +173,9 @@ def _ex23(b, h, st, rows, link_legs):
     else:
         # 4 bein jevnt mellom +-159: -53, 53 snappes til O16 i +-70,25.
         rows[1]['leg_y'] = [ys[1], ys[3]]
-    return {'b': b, 'h': h, 'bars': bars, 'rows': rows, 'M_Ed': -300e6, 'V_Ed': 300e3}
+    # Lastene: 60-90 % utnyttelse (M_Rd ca. 505 kNm; V_Rd ca. 253 kN i eks. 2, 379 kN i
+    # eks. 3). Informasjon, ikke input til kapasitetene.
+    return {'b': b, 'h': h, 'bars': bars, 'rows': rows, 'M_Ed': m_ed, 'V_Ed': v_ed}
 
 
 # ------------------------------------------------------------------------------- #
@@ -294,8 +316,10 @@ def main():
     res = results()
     for name in ('ex1', 'ex2', 'ex3', 'ex4'):
         r = res[name]
-        print(f'=== {name} ===')
-        print(f'  M_Rd     = {r["M_Rd"] / 1e6:10.2f} kNm   (x = {r["x"]:.2f} mm)')
+        geo = example_geometry()[name]
+        print(f'=== {name} ===  (M_Ed = {geo["M_Ed"] / 1e6:.0f} kNm, V_Ed = {geo["V_Ed"] / 1e3:.0f} kN)')
+        print(f'  M_Rd     = {r["M_Rd"] / 1e6:10.2f} kNm   (x = {r["x"]:.2f} mm, '
+              f'utnyttelse {abs(geo["M_Ed"]) / r["M_Rd"]:.0%})')
         print(f'  d        = {r["d"]:10.2f} mm     A_sl = {r["Asl"]:.1f} mm2')
         print(f'  V_Rd,c   = {r["V_Rd_c"] / 1e3:10.2f} kN')
         for rid, row in r['rows'].items():
@@ -303,7 +327,8 @@ def main():
                   f'(A_sw/s = {row["asw_s"]:.4f}, s_l ok: {row["sl_ok"]}, '
                   f'telles: {row["counted"]})')
         print(f'  V_Rd,s   = {r["V_Rd_s"] / 1e3:10.2f} kN   V_Rd,max = '
-              f'{r["V_Rd_max"] / 1e3:.2f} kN')
+              f'{r["V_Rd_max"] / 1e3:.2f} kN   utnyttelse V_Ed/V_Rd = '
+              f'{geo["V_Ed"] / r["V_Rd"]:.0%}')
         print(f'  rho_w,min: Sum A_sw/s f_ywk = {r["asw_s_fywk"]:.1f} N/mm  >=  '
               f'{r["asw_s_fywk_min"]:.1f} N/mm : {r["asw_min_ok"]}')
         print(f'  s_l,max  = {r["sl_max"]:10.2f} mm  alle rader ok: {r["sl_ok_all"]}')
