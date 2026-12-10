@@ -17,6 +17,7 @@ import { validate } from '../js/section.js';
 import { fromDocument, toDocument } from '../js/serialize.js';
 import { createStore } from '../js/store.js';
 import { EXAMPLES } from './v6-example-states.mjs';
+import { examplePayload } from './gen-v6-example-payloads.mjs';
 
 const readExample = (name) => JSON.parse(readFileSync(
   fileURLToPath(new URL(`../examples/${name}.json`, import.meta.url)), 'utf8'
@@ -43,17 +44,16 @@ const row = (ys, z, dia) => ys.map((y) => [y, z, dia]);
 const EXPECTED = {
   'ex1-wide-beam-two-groups': {
     bars: [
-      ...row([-400, -200, 0, 200, 400], -97, 16),
-      ...row([-300, -100, 100, 300], -99, 12),
-      ...row([-449, -224.5, 0, 224.5, 449], 99, 12),
+      ...row([-400, -200, 0, 200, 400], -122, 16),
+      ...row([-300, -100, 100, 300], -124, 12),
+      ...row([-449, -224.5, 0, 224.5, 449], 124, 12),
     ],
     rows: { L1: 'L1', L2: 'L1' },
     stirrups: [
       { id: 'S1', kind: 'outer', leg_y: [-460, 460] },
-      // S2/S3: se den egne `todo`-testen under — håndregningen har [-300, -100] og
-      // [100, 300].
-      { id: 'S2', kind: 'inner' },
-      { id: 'S3', kind: 'inner' },
+      // Indre bein omfar nærmeste ledige jern (−276 → −300, −92 → −100 osv.).
+      { id: 'S2', kind: 'inner', leg_y: [-300, -100] },
+      { id: 'S3', kind: 'inner', leg_y: [100, 300] },
     ],
   },
   'ex2-beam-interleaved-and-link': {
@@ -82,8 +82,8 @@ const EXPECTED = {
   },
   'ex4-reference-single-group': {
     bars: [
-      ...row([-400, -200, 0, 200, 400], -97, 16),
-      ...row([-449, -224.5, 0, 224.5, 449], 99, 12),
+      ...row([-400, -200, 0, 200, 400], -120, 16),
+      ...row([-447, -223.5, 0, 223.5, 447], 122, 12),
     ],
     rows: {},
     // GAMMEL form: ingen `kind`/`leg_y` — motoren skal regne som før v6.
@@ -92,17 +92,10 @@ const EXPECTED = {
 };
 
 /**
- * Feilene eksemplene FAKTISK har, med vilje ikke skjult: spec §7 gir bøyler c/c
- * 200 i en 300 mm bjelke, og s_l,max = 0,75·d ≈ 185 mm (EC2 9.2.2(6)).
- * Håndregningen (A5) regner også disse radene som «ikke ok». Eksempel 4 har dessuten
- * bare 2 bein Ø10 c200 over 1000 mm: A_sw/s = 0,785 < 0,876 (9.2.2(5)).
+ * Eksemplene skal være GYLDIGE snitt som appen regner: ingen feil og ingen advarsler
+ * fra `validate()`. (Med h = 300 og c200 som spec §7 først sa, var s_l,max ≈ 186 mm
+ * < 200 og appen nektet å regne — derfor h = 350, og Ø12 i eksempel 4 for ρ_w,min.)
  */
-const KNOWN_ERRORS = {
-  'ex1-wide-beam-two-groups': ['stirrup_spacing_exceeds_max'],
-  'ex2-beam-interleaved-and-link': [],
-  'ex3-mixed-fywk': [],
-  'ex4-reference-single-group': ['asw_below_minimum', 'stirrup_spacing_exceeds_max'],
-};
 
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
@@ -113,11 +106,24 @@ for (const name of Object.keys(EXAMPLES)) {
     assert.deepEqual(file.state, JSON.parse(JSON.stringify(fresh.state)));
   });
 
-  test(`${name}: laster, validerer uten andre feil enn de kjente, og gir en payload`, () => {
+  test(`${name}: laster, validerer uten feil eller advarsler, og gir en payload`, () => {
     const state = load(name);
-    const errors = [...new Set(validate(state).filter((m) => m.severity === 'error').map((m) => m.code))];
-    assert.deepEqual(errors.sort(), KNOWN_ERRORS[name]);
+    assert.deepEqual(validate(state).map((m) => `${m.severity}:${m.code}`), []);
     assert.doesNotThrow(() => buildPayload(state));
+  });
+
+  // Payloaden CPython-motoren regner i `tests/python/test_v6_examples_end_to_end.py`
+  // er appens EGEN payload for fila — ikke en avskrift. Regenerer med
+  // gen-v6-example-payloads.mjs når eksemplet endres med vilje.
+  test(`${name}: fixtures/payload-v6 er appens payload for fila`, () => {
+    const fixture = JSON.parse(readFileSync(fileURLToPath(
+      new URL(`./fixtures/payload-v6-${name}.json`, import.meta.url)), 'utf8'));
+    assert.deepEqual(examplePayload(name), fixture);
+  });
+
+  test(`${name}: én ULS- og én kvasi-permanent kombinasjon`, () => {
+    const types = load(name).combos.map((c) => c.type);
+    assert.deepEqual(types, ['uls', 'quasi_permanent']);
   });
 
   test(`${name}: payloaden bærer håndregningens jernkoordinater og bein`, () => {
@@ -141,15 +147,10 @@ for (const name of Object.keys(EXAMPLES)) {
   });
 }
 
-// AVVIK MELDT, IKKE RETTET: håndregningen snapper ALLE fire indre bein til nærmeste
-// UK-jern (−276 → −300). Snappingen i `stirrupLegPositions` er dagens regel for
-// `legs > 2`: benet søker til jernet bare innenfor kollisjonssonen
-// min(pitch/2, 1,5·(Ø_jern + Ø_bøyle)/2) = 19,5 mm, og −300 ligger 24 mm unna. JS gir
-// derfor S2 = [−276, −100] og S3 = [100, 276]. Hvilken side som skal gi etter, er et
-// valg for oppdragsgiveren.
-test('ex1: indre bein lik håndregningen ([-300, -100] og [100, 300])', {
-  todo: 'JS gir [-276, -100] / [100, 276] — snappevinduet, se kommentaren',
-}, () => {
+// Indre bein og bindere omfar et jern: de går til nærmeste ledige jern uten
+// avstandsvindu (−276 → −300 ligger 24 mm unna, utenfor det gamle vinduet på
+// 19,5 mm som fortsatt gjelder ekstra bein i en ytre rad). Dette er håndregningens tall.
+test('ex1: indre bein lik håndregningen ([-300, -100] og [100, 300])', () => {
   const sts = buildPayload(load('ex1-wide-beam-two-groups')).section.shear.stirrups;
   assert.deepEqual(sts[1].leg_y, [-300, -100]);
   assert.deepEqual(sts[2].leg_y, [100, 300]);

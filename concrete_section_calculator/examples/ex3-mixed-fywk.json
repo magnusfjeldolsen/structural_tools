@@ -23,7 +23,7 @@
       "epsuk": 0.075,
       "gamma_eps": 0.9,
       "gamma_s": 1.15,
-      "law": "elasticperfectlyplastic"
+      "law": "elasticplastic"
     },
     "cover": 35,
     "cover_side": 35,
@@ -68,8 +68,16 @@
         "name": "ULS 1",
         "type": "uls",
         "N_Ed": 0,
-        "M_Ed": -300,
+        "M_Ed": -380,
         "V_Ed": 300
+      },
+      {
+        "id": "C2",
+        "type": "quasi_permanent",
+        "N_Ed": 0,
+        "M_Ed": -190,
+        "V_Ed": 0,
+        "name": "Quasi-permanent 2"
       }
     ],
     "activeCombo": "C1",
@@ -104,7 +112,7 @@
       "mc_post_yield": 10
     },
     "sls": {
-      "exposure_class": null,
+      "exposure_class": "XC3",
       "w_max_override": null,
       "phi_ef": null,
       "h0_override": null,

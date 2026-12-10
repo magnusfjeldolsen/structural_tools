@@ -76,8 +76,11 @@ Eksisterende felt beholdes: `id, dia, spacing, legs, fywk, alpha`. Nytt:
 - **Beinposisjoner** — én funksjon, f.eks. `stirrupLegPositions(state)` →
   `[{row_id, y, dia, spacing, fywk}]`: ytre bein ved `±(b/2 − cover_side − Ø/2)`;
   automatiske indre bein fordelt jevnt over bredden mellom ytterbeina, samlet for alle
-  rader, og snappet til nærmeste lengdejern på strekksiden slik dagens `legs > 2` gjør.
-  `leg_y` overstyrer for sin rad.
+  rader. Bein i `inner`/`link`-rader går ALLTID til nærmeste ledige jern i ytterste
+  strekkrad (beinet omfar jernet), uten avstandsvindu; hjørnejern som ligger an mot den
+  ytre bøyla er tatt av den, og finnes det færre ledige jern enn bein, beholder resten
+  sin jevne plass. Ekstra bein i en enkelt `outer`-rad med `legs > 2` snappes som før,
+  bare innenfor `min(pitch/2, 1,5·(Ø_jern + Ø_bøyle)/2)`. `leg_y` overstyrer for sin rad.
 - **Overdekning**: `stirrupCoverDia` (loddrett, inngår i `dc`) = største Ø blant de
   LUKKEDE radene (`outer`/`inner`) — jernene hviler på dem. `link` teller ikke. Sideveis
   innrykk bruker `outer`-radens Ø. Med bare én rad er begge lik dagens verdi.
@@ -172,13 +175,32 @@ Legges i `concrete_section_calculator/examples/` som JSON som kan lastes med «L
 og en uavhengig håndregning i `docs/` (Python-skript uten `structuralcodes`, som
 `docs/prestress-hand-calc.py`) som testene sammenlikner motoren mot.
 
-1. **Bred bjelke 1000 × 300**, C30/37, B500: UK Ø16 c200 (5 stk) + Ø12 c200 (4 stk) i
+Felles: C30/37 (α_cc = 1,0), B500NC med fastning (`elasticplastic`), overdekning 35 mm,
+eksponeringsklasse XC3. Hvert eksempel har én ULS-kombinasjon (N = 0) med M_Ed og V_Ed på
+75–80 % utnyttelse og én kvasi-permanent SLS-kombinasjon. Alle fire er gyldige snitt:
+ingen valideringsfeil eller -advarsler, og alle motorkontroller oppfylt.
+
+1. **Bred bjelke 1000 × 350**, C30/37, B500: UK Ø16 c200 (5 stk) + Ø12 c200 (4 stk) i
    samme rad, OK 5Ø12; ytre bøyle Ø10 c200 + 2 indre bøyler Ø10 c200 (6 bein).
+   ULS M_Ed = −140 kNm, V_Ed = 210 kN; QP M = −90 kNm.
 2. **Bjelke 400 × 600**: UK 3Ø25 + 2Ø16 samme rad, andre rad 2Ø20; ytre Ø10 c150 + binder
-   Ø8 c300 (1 bein).
-3. **Blandet f_ywk og ulik c/c**: ytre Ø12 c150 (500) + indre Ø8 c250 (400).
-4. **Referanse**: eksempel 1 med bare én gruppe og én bøylerad — skal gi nøyaktig samme
-   tall som dagens versjon gir.
+   Ø8 c300 (1 bein). ULS M_Ed = −380 kNm, V_Ed = 200 kN; QP M = −150 kNm.
+3. **Blandet f_ywk og ulik c/c**: som 2, men ytre Ø12 c150 (500) + indre Ø8 c250 (400).
+   ULS M_Ed = −380 kNm, V_Ed = 300 kN; QP M = −190 kNm.
+4. **Referanse**: eksempel 1 med bare Ø16-gruppa og én bøylerad, Ø12 c200 (2 bein) —
+   gammel payloadform, skal gi nøyaktig samme tall som dagens versjon gir.
+   ULS M_Ed = −100 kNm, V_Ed = 100 kN; QP M = −65 kNm.
+
+Eksempel 1 og 4 var først 1000 × 300. Da er d ≈ 248 og s_l,max = 0,75·d ≈ 186 mm < 200
+(EC2 9.2.2(6)), og appen nekter å regne; derfor h = 350 (s_l,max ≈ 223). Eksempel 4 har
+Ø12 og ikke Ø10 fordi to bein Ø10 c200 over b = 1000 gir A_sw/s = 0,785 < 0,876
+(ρ_w,min, 9.2.2(5)). NB: eksempel 4 har s_t = 918 mm mellom de to beina, over
+s_t,max = 221 mm (9.2.2(8)); verken validering eller motor kontrollerer s_t for én rad
+med to bein (oppførselen fra før v6), så det vises ikke som brudd.
+
+Appens payload for hvert eksempel lagres i `tests/fixtures/payload-v6-*.json`
+(`tests/gen-v6-example-payloads.mjs`) og kjøres gjennom CPython-motoren mot
+håndregningen i `tests/python/test_v6_examples_end_to_end.py`.
 
 ## 8. Akseptkriterier
 
