@@ -28,6 +28,8 @@
 import { concreteProps } from './materials.js';
 import { circleInConcrete, chordIntervals, polygonIssues, polygonProps } from './polygon.js';
 import {
+  aswPerSpacing,
+  barPlacementOpts,
   barPositions,
   effectiveDepth,
   effectiveDepthGeometric,
@@ -39,7 +41,13 @@ import {
   layerSpan,
   minClearBetween,
   minClearDistance,
-  stirrupCoverDia,
+  outerStirrupIndex,
+  resolveRows,
+  STIRRUP_KINDS,
+  isSimpleStirrupSetup,
+  stirrupKind,
+  stirrupLegPositions,
+  stirrupSideDia,
   tensionArea,
   totalArea,
   totalAswPerSpacing,
@@ -329,6 +337,113 @@ function issue(code, severity, message, field) {
   return { code, severity, message, field };
 }
 
+/* ------------------------------------------------------------------ *
+ * Rader (v6 §1.1) — hjelpere til `validate()`
+ * ------------------------------------------------------------------ */
+
+/** Ligger `a` og `b` i samme rad? */
+function sameRow(rows, a, b) {
+  return rows.some((r) => r.layers.length > 1 && r.layers.includes(a) && r.layers.includes(b));
+}
+
+/** Største Ø i raden laget ligger i — den rå verdien, som `minClearBetween` alltid har fått. */
+function rowMaxDiaOf(rows, layer) {
+  const row = rows.find((r) => r.layers.includes(layer));
+  if (!row || row.layers.length < 2) return layer.dia;
+  return row.layers.reduce((m, l) => (num(l.dia) > num(m) ? l.dia : m), row.layers[0].dia);
+}
+
+/** Norsk tekst for en kuttet `row_with` (koden fra `rowLinkProblem`). */
+function rowLinkMessage(code, layer, i, layers) {
+  const id = layer.id || i + 1;
+  const target = layer.row_with;
+  const tail = ' Laget regnes som egen rad.';
+  switch (code) {
+    case 'row_with_dangling':
+      return `Lag ${id}: «samme rad som ${target}» peker på et lag som ikke finnes.${tail}`;
+    case 'row_with_other_edge':
+      return `Lag ${id}: «samme rad som ${target}» peker på et lag på motsatt kant.${tail}`;
+    case 'row_with_prestress':
+      return `Lag ${id}: spennlag kan ikke dele rad med andre lag i denne versjonen.${tail}`;
+    case 'row_with_mode_mismatch':
+      return `Lag ${id}: et lag med antall jern og et lag med senteravstand kan ikke dele rad.${tail}`;
+    default: {
+      const self = target === layer.id || !layers.some((l) => l.id === target);
+      return self
+        ? `Lag ${id}: «samme rad som» peker på laget selv.${tail}`
+        : `Lag ${id}: «samme rad som» går i ring (${target} → … → ${id}).${tail}`;
+    }
+  }
+}
+
+/**
+ * Fri avstand mellom ALLE nabojern i hver rad, på tvers av grupper, mot
+ * `minClearBetween(ØA, ØB)` — og at ytterjernene ligger innenfor bøylen
+ * (v6 §1.1). Erstatter `layer_too_wide` for delte rader og c/c-grupper:
+ * koordinatene er de samme `barPositions` gir payloaden og figuren, så
+ * meldingen kan si NØYAKTIG hvilke to jern som er for nære og hvor mye som
+ * mangler. Feil, ikke advarsel — samme alvor som `layer_too_wide`.
+ */
+function rowSpacingIssues(state, rows) {
+  const out = [];
+  const layers = state.layers || [];
+  const geometry = barGeometry(state);
+  const opts = barPlacementOpts(state);
+  const coverSide = num(state.cover_side) || 0;
+  const side = num(opts.stirrup_dia) || 0;
+  for (const row of rows) {
+    const bars = [];
+    for (const l of row.layers) {
+      for (const p of barPositions(l, geometry, opts) || []) bars.push({ ...p, layer: l });
+    }
+    bars.sort((a, b) => a.y - b.y);
+    const label = (k) => `jern ${k + 1} (Ø${bars[k].dia}, lag ${bars[k].layer.id})`;
+    let worst = null;
+    let failing = 0;
+    for (let k = 0; k + 1 < bars.length; k++) {
+      const a = bars[k];
+      const b = bars[k + 1];
+      const free = (b.y - a.y) - (num(a.dia) + num(b.dia)) / 2;
+      const need = minClearBetween(a.dia, b.dia, state.spacing);
+      if (free < need - 1e-9) {
+        failing += 1;
+        if (!worst || need - free > worst.need - worst.free) worst = { k, free, need };
+      }
+    }
+    if (worst) {
+      const lead = layers.indexOf(bars[worst.k + 1].layer);
+      out.push(issue(
+        'row_bars_too_close',
+        'error',
+        `Rad ${row.id}: ${label(worst.k)} og ${label(worst.k + 1)} har fri avstand `
+          + `${worst.free.toFixed(1)} mm, EC2 8.2(2) krever ${worst.need} mm — mangler `
+          + `${(worst.need - worst.free).toFixed(1)} mm.`
+          + (failing > 1 ? ` ${failing} nabopar i raden er for nære.` : ''),
+        `layers.${lead}.count`
+      ));
+    }
+    // Innenfor bøylen: målt mot bøylas innerside i radens høyde.
+    const span = layerSpan(row.layers[0], geometry);
+    if (!bars.length || (geometry.polygon && !span)) continue;
+    const yc = span ? (span[0] + span[1]) / 2 : 0;
+    const inner = (span ? (span[1] - span[0]) / 2 : num(geometry.b) / 2) - coverSide - side;
+    const first = bars[0];
+    const last = bars[bars.length - 1];
+    const over = Math.max((yc - inner) - (first.y - num(first.dia) / 2), (last.y + num(last.dia) / 2) - (yc + inner));
+    if (over > 1e-6) {
+      const at = (first.y - num(first.dia) / 2) < yc - inner ? first : last;
+      out.push(issue(
+        'row_bars_outside_stirrup',
+        'error',
+        `Rad ${row.id}: ytterjernet Ø${at.dia} i lag ${at.layer.id} stikker ${over.toFixed(1)} mm `
+          + 'utenfor bøylas innerside.',
+        `layers.${layers.indexOf(at.layer)}.count`
+      ));
+    }
+  }
+  return out;
+}
+
 /**
  * Sant når kombinasjonen ikke påfører tverrsnittet noe som helst.
  *
@@ -474,6 +589,24 @@ export function validate(state = {}) {
     );
   }
 
+  // --- 1b. Rader (v6 §1.1) ---
+  // Pekere som ikke kan følges er kuttet i modellen (laget er egen rad); her sies
+  // det fra, med koden fra `rowLinkProblem`.
+  const { rows, problems: rowProblems } = resolveRows(layers);
+  layers.forEach((layer, i) => {
+    const code = rowProblems.get(layer);
+    if (code) out.push(issue(code, 'error', rowLinkMessage(code, layer, i, layers), `layers.${i}.row_with`));
+  });
+  // Lag som plasseres av raden (delt rad eller egen c/c) i et bjelkesnitt.
+  const placedByRow = new Set();
+  if (state.sectionType !== 'slab') {
+    for (const row of rows) {
+      const shared = row.layers.length > 1;
+      if (row.layers.some((l) => l.mode === 'spacing')) continue;
+      if (shared || row.layers.some((l) => num(l.spacing) > 0)) row.layers.forEach((l) => placedByRow.add(l));
+    }
+  }
+
   // --- 1 og 2. Per lag ---
   layers.forEach((layer, i) => {
     const dia = num(layer.dia);
@@ -510,8 +643,7 @@ export function validate(state = {}) {
         return;
       }
       available = span[1] - span[0];
-      const opts = { ...state, stirrup_dia: stirrupCoverDia(state) };
-      const outside = barPositions(layer, barGeometry(state), opts)
+      const outside = barPositions(layer, barGeometry(state), barPlacementOpts(state))
         .some((p) => !circleInConcrete(polygon, p.y, p.z, p.dia / 2));
       if (outside) {
         out.push(
@@ -525,13 +657,16 @@ export function validate(state = {}) {
         );
       }
     }
-    if (state.sectionType !== 'slab' && layer.mode !== 'spacing') {
+    // Delte rader og c/c-grupper kontrolleres jern for jern under (`rowSpacingIssues`,
+    // v6 §1.1) — `layer_too_wide` antar jevn fordeling av ETT lag over hele bredden,
+    // og det er ikke lenger sant for dem.
+    if (state.sectionType !== 'slab' && layer.mode !== 'spacing' && !placedByRow.has(layer)) {
       const n = layerBarCount(layer);
       // EC2 8.2(2), ikke lenger bare et gulv på 20 mm — k1/k2/d_g er
       // brukerstyrte NA-parametere (§2 i endringsrunde 2).
       const clear = minClearDistance(dia, state.spacing);
       const needed =
-        2 * (num(state.cover_side) + stirrupCoverDia(state)) + n * dia + (n - 1) * clear;
+        2 * (num(state.cover_side) + stirrupSideDia(state)) + n * dia + (n - 1) * clear;
       if (available < needed) {
         out.push(
           issue(
@@ -546,6 +681,9 @@ export function validate(state = {}) {
     }
   });
 
+  // --- 5a. Fri avstand i raden, jern for jern (v6 §1.1) ---
+  out.push(...rowSpacingIssues(state, rows.filter((r) => r.layers.some((l) => placedByRow.has(l)))));
+
   // --- 5. Overlappende lag ---
   // Arealene integreres uavhengig, så ULS-momentet blir riktig — men inndataen
   // er nesten alltid feil. Derfor advarsel, ikke feil.
@@ -553,6 +691,9 @@ export function validate(state = {}) {
     for (let j = i + 1; j < layers.length; j++) {
       const a = layers[i];
       const c = layers[j];
+      // To lag i SAMME rad ligger side om side med vilje; om jernene deres
+      // kolliderer, er det `rowSpacingIssues` som måler det, jern for jern.
+      if (sameRow(rows, a, c)) continue;
       const gap = Math.abs(layerCentroidZ(a, h) - layerCentroidZ(c, h));
       if (gap < (num(a.dia) + num(c.dia)) / 2) {
         out.push(
@@ -578,8 +719,12 @@ export function validate(state = {}) {
     for (let i = 0; i < onEdge.length - 1; i++) {
       const a = onEdge[i];
       const b = onEdge[i + 1];
+      // Lagene i SAMME rad ligger side om side, ikke over hverandre (v6 §1.1).
+      if (sameRow(rows, a, b)) continue;
       const free = Math.abs(num(b.dc) - num(a.dc)) - (num(a.dia) + num(b.dia)) / 2;
-      const minClear = minClearBetween(a.dia, b.dia, state.spacing);
+      // Radens STØRSTE Ø styrer den frie avstanden til naboraden (v6 §1.1). For
+      // et lag alene er det laget selv, og tallet er det gamle.
+      const minClear = minClearBetween(rowMaxDiaOf(rows, a), rowMaxDiaOf(rows, b), state.spacing);
       if (free < minClear) {
         out.push(
           issue(
@@ -636,35 +781,58 @@ export function validate(state = {}) {
     // har funnet på, er verre enn en som lar være å svare på ett punkt.
     const hasTensionDepth = Number.isFinite(d) && d > 0;
 
-    // Motoren summerer radene som PARALLELLE bøylesett (`engine.py:617-625`),
-    // men figuren tegner bare rad 0 og `stirrup_dia`/`dc` følger bare rad 0.
-    // To rader ga målt 2,7 ganger kapasiteten uten at figuren endret seg. UI-et
-    // tilbyr derfor bare én rad — men en fil eller et `setInputs`-kall går
-    // utenom UI-et, og da skal det si fra i stedet for å regne i stillhet.
-    if (stirrups.length > 1) {
-      out.push(
-        issue(
-          'stirrup_multiple_rows_unsupported',
-          'error',
-          'Bare én bøylerad støttes i denne versjonen. Motoren ville summert radene '
-            + 'som parallelle bøylesett, mens tegningen og overdekningen bare viser den første.',
-          'shear.stirrups'
-        )
-      );
+    // FLERE BØYLERADER (v6 §1.2). Sperrene `stirrup_multiple_rows_unsupported` og
+    // `stirrup_mixed_fywk` er borte: motoren summerer V_Rd,s rad for rad med
+    // radens egen f_ywd, og figuren, `dc` og bøylebeina leser nå alle radene.
+    // Det enkle oppsettet fra før v6 (én ytre rad uten manuelle bein) går de
+    // gamle kontrollene under, uendret.
+    const simple = isSimpleStirrupSetup(state);
+    const outerCount = stirrups.filter((st, i) => stirrupKind(st, i) === 'outer').length;
+    if (outerCount === 0) {
+      out.push(issue('stirrup_no_outer', 'error',
+        'Ingen bøylerad er en ytre bøyle. Nøyaktig én rad må være «outer» — den lukkede '
+          + 'bøylen langs omkretsen som jernene ligger an mot.', 'shear.stirrups'));
+    } else if (outerCount > 1) {
+      out.push(issue('stirrup_multiple_outer', 'error',
+        `${outerCount} bøylerader er satt som ytre bøyle. Bare én rad kan ligge langs omkretsen.`,
+        'shear.stirrups'));
     }
-
-    // Alle rader må ha samme f_ywk i v1 — `VRds` tar én felles `fyk`.
-    const distinctFywk = new Set(stirrups.map((st) => num(st.fywk)));
-    if (distinctFywk.size > 1) {
-      out.push(
-        issue(
-          'stirrup_mixed_fywk',
-          'error',
-          'Alle bøylerader må ha samme f_ywk i v1 — VRds tar bare én felles f_yk.',
-          'shear.stirrups'
-        )
-      );
-    }
+    const frameIdx = Math.max(0, outerStirrupIndex(state));
+    const frameDia = num((stirrups[frameIdx] || {}).dia) || 0;
+    const legEdge = b / 2 - (num(state.cover_side) || 0) - frameDia / 2;
+    stirrups.forEach((st, i) => {
+      const id = st.id || i + 1;
+      if ('kind' in st && st.kind !== undefined && st.kind !== null && !STIRRUP_KINDS.includes(st.kind)) {
+        out.push(issue('stirrup_kind_invalid', 'error',
+          `Bøyle ${id}: ukjent type «${st.kind}». Lovlige typer er outer, inner og link.`,
+          `shear.stirrups.${i}.kind`));
+      }
+      if (!simple) {
+        const kind = stirrupKind(st, i);
+        const legs = num(st.legs);
+        const ok = Number.isInteger(legs) && (kind === 'outer' ? legs >= 2
+          : kind === 'inner' ? legs >= 2 && legs % 2 === 0 : legs >= 1);
+        if (!ok) {
+          const rule = kind === 'outer' ? 'minst 2' : kind === 'inner' ? 'et partall, minst 2' : 'minst 1';
+          out.push(issue('stirrup_legs_invalid', 'error',
+            `Bøyle ${id} (${kind}): antall bein må være ${rule}. Har ${st.legs}.`,
+            `shear.stirrups.${i}.legs`));
+        }
+      }
+      if (Array.isArray(st.leg_y)) {
+        const ys = st.leg_y.map((v) => num(v));
+        const wrongCount = ys.length !== num(st.legs);
+        const bad = ys.some((y) => !Number.isFinite(y) || Math.abs(y) > legEdge + 1e-6);
+        if (wrongCount || bad) {
+          out.push(issue('stirrup_leg_y_invalid', 'error',
+            wrongCount
+              ? `Bøyle ${id}: ${ys.length} beinposisjoner oppgitt, men raden har ${st.legs} bein.`
+              : `Bøyle ${id}: en beinposisjon er ikke et tall eller ligger utenfor den ytre bøylen `
+                + `(±${legEdge.toFixed(1)} mm).`,
+            `shear.stirrups.${i}.leg_y`));
+        }
+      }
+    });
 
     stirrups.forEach((st, i) => {
       // FØRST: en senteravstand som ikke er positiv er ikke et skjevt tall, det
@@ -709,7 +877,9 @@ export function validate(state = {}) {
       }
       // Benavstand er bare et tema med mer enn to ben — med to ben ER benene
       // de ytre, og det finnes ingen indre avstand å sjekke (§3.3).
-      if (hasTensionDepth && num(st.legs) > 2) {
+      // Gjelder det ENKLE oppsettet og det frie tverrsnittet (der beina ikke har
+      // noen plassering å lese — `b_w` er stegbredden). Flere rader: se under.
+      if ((simple || custom) && hasTensionDepth && num(st.legs) > 2) {
         const legPitch =
           (bw - 2 * (num(state.cover_side) + num(st.dia) / 2)) / (num(st.legs) - 1);
         if (legPitch > stMax) {
@@ -730,6 +900,24 @@ export function validate(state = {}) {
     // uten dette unntaket ville standardplata (b_w = 1000, ingen bøyler)
     // fått en HARD feil på hver eneste kjøring, og det samme ville hver
     // bjelke gjort før brukeren rakk å legge inn bøyler.
+    // s_t FRA BEINA (v6 §1.2, EC2 9.2.2(8)): største avstand mellom nabobein,
+    // samlet over alle rader, fra `stirrupLegPositions` — samme bein som figuren
+    // tegner og payloaden sender som `leg_y`.
+    if (!simple && !custom && hasTensionDepth) {
+      const ys = stirrupLegPositions(state, barGeometry(state)).map((l) => l.y)
+        .filter(Number.isFinite).sort((p, q) => p - q);
+      let gap = 0;
+      for (let k = 0; k + 1 < ys.length; k++) gap = Math.max(gap, ys[k + 1] - ys[k]);
+      if (gap > stMax) {
+        out.push(issue('stirrup_legs_spacing_exceeds_max', 'warning',
+          `Største avstand mellom nabobein (alle bøylerader samlet) er ${gap.toFixed(1)} mm og `
+            + `overskrider s_t,max = min(0,75·d, 600) = ${stMax.toFixed(1)} mm (EC2 9.2.2(8)).`,
+          'shear.stirrups'));
+      }
+    }
+
+    const fywks = stirrups.map((st) => num(st.fywk));
+    const mixedFywk = new Set(fywks).size > 1;
     const rhoWMin = (0.08 * Math.sqrt(num((state.concrete || {}).fck))) / num(stirrups[0].fywk);
     const aswSMin = rhoWMin * bw;
     const aswS = totalAswPerSpacing(stirrups);
@@ -738,7 +926,19 @@ export function validate(state = {}) {
     // av «senteravstanden må være større enn null» er den samme feilen sagt to
     // ganger, hvorav den ene peker på feil årsak.
     const spacingBroken = stirrups.some((st) => !(num(st.spacing) > 0));
-    if (!spacingBroken && aswS < aswSMin) {
+    // BLANDET f_ywk (v6 §3.2): minstekravet kontrolleres KRAFTEKVIVALENT,
+    // Σ A_sw,i/s_i · f_ywk,i ≥ 0,08·√f_ck·b_w — samme regel som motoren. Med én
+    // f_ywk er det nøyaktig den gamle sammenlikningen, som står urørt under.
+    if (mixedFywk) {
+      const force = stirrups.reduce((sum, st) => sum + aswPerSpacing(st) * num(st.fywk), 0);
+      const need = 0.08 * Math.sqrt(num((state.concrete || {}).fck)) * bw;
+      if (!spacingBroken && force < need) {
+        out.push(issue('asw_below_minimum', 'error',
+          `Σ A_sw/s · f_ywk = ${force.toFixed(1)} N/mm er mindre enn minstekravet `
+            + `0,08·√f_ck·b_w = ${need.toFixed(1)} N/mm etter EC2 9.2.2(5) (bøyleradene har ulik f_ywk).`,
+          'shear.stirrups'));
+      }
+    } else if (!spacingBroken && aswS < aswSMin) {
       out.push(
         issue(
           'asw_below_minimum',

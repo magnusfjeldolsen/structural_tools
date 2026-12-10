@@ -1,0 +1,155 @@
+{
+  "format": "concrete-section-calculator",
+  "doc_schema": 1,
+  "app_version": "1.1.0",
+  "saved_at": "2026-12-10T00:00:00.000Z",
+  "state": {
+    "schema": 1,
+    "sectionType": "beam",
+    "geometry": {
+      "b": 1000,
+      "h": 300
+    },
+    "concrete": {
+      "fck": 30,
+      "gamma_c": 1.5,
+      "alpha_cc": 1,
+      "law": "parabolarectangle"
+    },
+    "steel": {
+      "fyk": 500,
+      "Es": 200000,
+      "k": 1.08,
+      "epsuk": 0.075,
+      "gamma_eps": 0.9,
+      "gamma_s": 1.15,
+      "law": "elasticperfectlyplastic"
+    },
+    "cover": 35,
+    "cover_side": 35,
+    "spacing": {
+      "k1": 1,
+      "k2": 5,
+      "d_g": 16
+    },
+    "layers": [
+      {
+        "id": "L1",
+        "mode": "bars",
+        "dia": 16,
+        "count": 5,
+        "edge": "bottom",
+        "dc": 53,
+        "dc_auto": true,
+        "spacing": 200
+      },
+      {
+        "id": "L2",
+        "mode": "bars",
+        "dia": 12,
+        "count": 4,
+        "edge": "bottom",
+        "dc": 51,
+        "dc_auto": true,
+        "spacing": 200,
+        "row_with": "L1"
+      },
+      {
+        "id": "L3",
+        "mode": "bars",
+        "dia": 12,
+        "count": 5,
+        "edge": "top",
+        "dc": 51,
+        "dc_auto": true
+      }
+    ],
+    "combos": [
+      {
+        "id": "C1",
+        "name": "ULS 1",
+        "type": "uls",
+        "N_Ed": 0,
+        "M_Ed": -80,
+        "V_Ed": 150
+      }
+    ],
+    "activeCombo": "C1",
+    "resultView": "envelope",
+    "analysis": "bending",
+    "shear": {
+      "strut_angle_deg": 45,
+      "z_factor": 0.9,
+      "stirrups": [
+        {
+          "id": "S1",
+          "dia": 10,
+          "spacing": 200,
+          "legs": 2,
+          "fywk": 500,
+          "alpha": 90
+        },
+        {
+          "id": "S2",
+          "dia": 10,
+          "spacing": 200,
+          "legs": 2,
+          "fywk": 500,
+          "alpha": 90,
+          "kind": "inner"
+        },
+        {
+          "id": "S3",
+          "dia": 10,
+          "spacing": 200,
+          "legs": 2,
+          "fywk": 500,
+          "alpha": 90,
+          "kind": "inner"
+        }
+      ]
+    },
+    "options": {
+      "subtract_bar_area": false,
+      "mc_pre_yield": 10,
+      "mc_post_yield": 10
+    },
+    "sls": {
+      "exposure_class": null,
+      "w_max_override": null,
+      "phi_ef": null,
+      "h0_override": null,
+      "RH": 50,
+      "t0": 28,
+      "t_life": 18250,
+      "cement": "N",
+      "assume_cracked": false,
+      "sigma_c_char_factor": 0.6,
+      "sigma_c_qp_factor": 0.45,
+      "sigma_s_char_factor": 0.8
+    },
+    "doc": {
+      "project": "",
+      "title": "",
+      "author": "",
+      "date": "",
+      "note": ""
+    },
+    "prestress": {
+      "fck_t0": null,
+      "t0_transfer": null,
+      "phi_override": null,
+      "M_transfer": null,
+      "M_permanent": null,
+      "sigma_p_inf": null,
+      "relaxation_class": 2,
+      "density": 25,
+      "span": null
+    },
+    "stash": {
+      "beam": null,
+      "slab": null,
+      "custom": null
+    }
+  }
+}

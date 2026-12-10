@@ -50,7 +50,9 @@
  * refererer `N` og `M` til. SVG har y nedover, så `toPaper()` snur z.
  */
 
-import { barPositions, stirrupCoverDia } from './rebar.js';
+import {
+  barPlacementOpts, barPositions, outerStirrupIndex, stirrupLegPositions,
+} from './rebar.js';
 // `sectionWidth` og ALDRI `state.geometry.b`: plata regnes per meter, og for
 // `sectionType === 'slab'` returnerer `sectionWidth` 1000 uansett hva som ligger
 // igjen i `geometry.b` fra en bjelke. Leste figuren `geometry.b` direkte, kunne
@@ -461,15 +463,9 @@ export function sectionViewBox(state, opts = {}) {
  */
 function allBars(state) {
   const layers = Array.isArray(state?.layers) ? state.layers : [];
-  const opts = {
-    sectionType: state?.sectionType,
-    cover: state?.cover,
-    cover_side: state?.cover_side,
-    // Boeyla finnes bare i `shear.stirrups` naa. `stirrupCoverDia` tar den
-    // stoerste blant radene, saa den VANNRETTE innrykkingen her og den
-    // loddrette i `dc` bruker noeyaktig samme tall.
-    stirrup_dia: stirrupCoverDia(state || {}),
-  };
+  // SAMME argumenter som payloaden (`barPlacementOpts`): sideveis innrykk fra den
+  // ytre bøyla, og søskenlagene, som et lag i en delt rad trenger (v6 §1.1).
+  const opts = barPlacementOpts(state || {});
   const out = [];
   for (const layer of layers) {
     for (const p of barPositions(layer, drawGeometry(state), opts) || []) {
@@ -556,7 +552,10 @@ function cornerBarDia(bars, y0, y1, z0, z1, stirrupDia) {
 export function stirrupGeometry(state) {
   const list = Array.isArray(state?.shear?.stirrups) ? state.shear.stirrups : [];
   if (!list.length) return null;
-  const st = list[0];
+  // Den YTRE raden (v6 §1.2) — uten `kind` er det rad 0, som før.
+  const outerAt = outerStirrupIndex(state || {});
+  const stIndex = outerAt >= 0 ? outerAt : 0;
+  const st = list[stIndex];
 
   const b = Math.max(1e-9, Number(sectionWidth(state || {})) || 0);
   const h = Math.max(1e-9, Number(state?.geometry?.h) || 0);
@@ -587,39 +586,16 @@ export function stirrupGeometry(state) {
   const legY = [];
   const legBends = [];
   if (legs > 2 && innerW > 0) {
-    const pitch = innerW / (legs - 1);
-    for (let i = 1; i < legs - 1; i++) {
-      const even = y0 + i * pitch;
-
-      // Nærmeste jern innenfor det strenge vinduet, og ALDRI et jern et
-      // tidligere ben allerede har tatt: to ben i samme y er ett ben i
-      // figuren, og da hadde brukeren sett færre avskjæringssnitt enn han la inn.
-      // KANDIDATENE ER STREKKARMERINGEN, ikke et hvilket som helst jern. Et
-      // flerbens bøylesett bindes til det ytterste laget; et jern i et indre
-      // lag ligger ikke i noen bøy. Uten dette kunne benet snappe til et
-      // overkantjern 0,67 mm unna et underkantjern og bomme på begge — det
-      // NÆR-BOMMET er nettopp det som ser klumsete ut.
-      const hookZ = bars.reduce((lo, b) => (lo === null || b.z < lo ? b.z : lo), null);
-      const hookable = bars.filter((b) => hookZ !== null && Math.abs(b.z - hookZ) < 1e-9);
-
-      // VINDUET ER KOLLISJONSSONEN, ikke et halvt spenn. Snapper man alltid til
-      // nærmeste jern, flyttes benet selv når den jevne posisjonen står fritt:
-      // med 3 ben og 4 jern havnet det midtre benet 32 mm ut av midten uten at
-      // noe var i veien. Brukeren ba om at benet skal søke til jernet NÅR det
-      // ellers ville kollidert — ikke bestandig. `1.5 ·` gir litt margin, så et
-      // ben som nesten treffer (det som ser klumsete ut) også blir dratt helt
-      // inn i bøyen i stedet for å bli stående og gnisse mot jernet.
-      const touch = hookable.reduce((m, b) => Math.max(m, (b.dia + dia) / 2), 0);
-      let snap = null;
-      let best = Math.min(pitch / 2, 1.5 * touch);
-      for (const bar of hookable) {
-        const d = Math.abs(bar.y - even);
-        if (d < best && !legY.some((y) => Math.abs(y - bar.y) < 1e-9)) {
-          best = d;
-          snap = bar.y;
-        }
-      }
-      const y = snap === null ? even : snap;
+    // BEINAS POSISJONER KOMMER FRA MODELLEN (v6 §1.2): `stirrupLegPositions` i
+    // `rebar.js` er eneste kilde, og payloadens `leg_y` og `s_t`-kontrollen leser
+    // den samme. Jevn fordeling og snapping til strekkjernet (vinduet, «aldri et
+    // jern et annet bein har tatt») står dokumentert der. Her tegnes bare den
+    // ytre radens indre bein; flere rader tegnes av en senere runde.
+    const legs_ = stirrupLegPositions(state || {}, drawGeometry(state))
+      .filter((l) => l.row_index === stIndex && !l.outer);
+    for (const leg of legs_) {
+      const y = leg.y;
+      const snap = leg.snapped ? y : null;
       legY.push(y);
 
       const bends = [];
@@ -862,15 +838,8 @@ export function drawSection(state, opts = {}) {
 
   /* --- Armering ----------------------------------------------------- */
   const layers = Array.isArray(state?.layers) ? state.layers : [];
-  const barOpts = {
-    sectionType: state?.sectionType,
-    cover: state?.cover,
-    cover_side: state?.cover_side,
-    // Boeyla finnes bare i `shear.stirrups` naa. `stirrupCoverDia` tar den
-    // stoerste blant radene, saa den VANNRETTE innrykkingen her og den
-    // loddrette i `dc` bruker noeyaktig samme tall.
-    stirrup_dia: stirrupCoverDia(state || {}),
-  };
+  // Se `allBars`: én kilde til argumentene, så figuren og payloaden ser samme jern.
+  const barOpts = barPlacementOpts(state || {});
 
   const drawn = [];   // {layer, bars}
   let bars = `<g data-role="rebar" fill="${c.rebar}">`;

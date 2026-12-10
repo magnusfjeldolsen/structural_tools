@@ -21,7 +21,10 @@ export const MODULE_ID = 'concrete_section_calculator';
 export const MODULE_NAME = 'Concrete section — ULS';
 
 /** Semver for selve modulen, ikke for `structuralcodes`. */
-export const MODULE_VERSION = '1.0.0';
+// 1.1.0 (v6, sak #102): jerngrupper i samme rad og flere bøylerader. Payload-
+// kontrakten er fortsatt `SCHEMA_VERSION` 1: de nye feltene er valgfrie og
+// sendes bare når de brukes, så en gammel tilstand gir samme payload som før.
+export const MODULE_VERSION = '1.1.0';
 
 /**
  * Versjonen av JSON-kontrakten mellom JS og Python (plan §5).

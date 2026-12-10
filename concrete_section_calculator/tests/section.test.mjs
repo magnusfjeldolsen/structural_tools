@@ -332,13 +332,18 @@ test('validate regel 2: breddekontrollen leser BØYLERADEN, ikke et geometrifelt
   assert.ok(find(beamState({ geometry, layers, shear: shear(row(12)) }), 'layer_too_wide'),
     'Ø12-bøyla skal spise 24 mm av bredden');
 
-  // Flere rader: den GROVESTE gjelder, som i `stirrupCoverDia`.
-  //   Ø6 alene:    2·(40 + 6)  + 175 = 267 ≤ 270  → OK
-  //   Ø6 og Ø12:   2·(40 + 12) + 175 = 279 > 270  → for trangt
+  // Flere rader (ENDRET MED VILJE i v6 §1.2): sideveis er det den YTRE bøyla
+  // som ligger mellom sideoverdekningen og jernene, så det er DENS Ø som teller.
+  // En indre bøyle står inne i snittet og flytter ikke ytterjernene.
+  //   Ø6 ytre (+ Ø12 indre): 2·(40 + 6)  + 175 = 267 ≤ 270  → OK
+  //   Ø12 ytre (+ Ø6 indre): 2·(40 + 12) + 175 = 279 > 270  → for trangt
   assert.ok(!find(beamState({ geometry, layers, shear: shear(row(6)) }), 'layer_too_wide'),
     '2·(40+6) + 175 = 267 ≤ 270');
-  assert.ok(find(beamState({ geometry, layers, shear: shear(row(6), row(12, 'S2')) }),
-    'layer_too_wide'), 'den groveste bøyla styrer, ikke den første raden');
+  assert.ok(!find(beamState({ geometry, layers, shear: shear(row(6), row(12, 'S2')) }),
+    'layer_too_wide'), 'den ytre Ø6 styrer sideveis, ikke den indre Ø12');
+  assert.ok(find(beamState({ geometry, layers,
+    shear: shear({ ...row(6), kind: 'inner' }, { ...row(12, 'S2'), kind: 'outer' }) }),
+  'layer_too_wide'), 'den ytre bøyla er Ø12 her, uansett rekkefølge');
 });
 
 test('validate regel 3: materialfaktorer som ikke kan være 0', () => {
@@ -585,7 +590,10 @@ test('validate skjær 5: stirrup_alpha_unsupported — kun α = 90° i v1', () =
   assert.equal(m.severity, 'error');
 });
 
-test('validate skjær 6: stirrup_mixed_fywk — alle rader må ha samme f_ywk i v1', () => {
+// ENDRET MED VILJE i v6 §1.2: sperrene `stirrup_mixed_fywk` og
+// `stirrup_multiple_rows_unsupported` er fjernet — motoren summerer V_Rd,s rad
+// for rad med radens egen f_ywd, og figur og `dc` leser alle radene.
+test('validate skjær 6: blandet f_ywk og flere rader er lov (v6) — ingen sperre', () => {
   const s = beamState({
     shear: {
       strut_angle_deg: 45,
@@ -596,11 +604,10 @@ test('validate skjær 6: stirrup_mixed_fywk — alle rader må ha samme f_ywk i 
       ],
     },
   });
-  const m = find(s, 'stirrup_mixed_fywk');
-  assert.ok(m, 'mangler stirrup_mixed_fywk');
-  assert.equal(m.severity, 'error');
+  assert.ok(!find(s, 'stirrup_mixed_fywk'));
+  assert.ok(!find(s, 'stirrup_multiple_rows_unsupported'));
 
-  // Samme f_ywk på begge rader: ingen melding.
+  // Samme f_ywk på begge rader: heller ingen melding.
   const same = beamState({
     shear: {
       strut_angle_deg: 45,
