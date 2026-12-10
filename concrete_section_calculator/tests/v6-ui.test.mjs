@@ -57,8 +57,11 @@ test('korthånd: alt som ble godtatt før, tolkes likt (ingen nye nøkler)', () 
     'Ø10/150 t 40': { mode: 'spacing', dia: 10, spacing: 150, edge: 'top', dc: 40, dcGiven: true },
     '2xo25 uk 45': { mode: 'bars', dia: 25, count: 2, edge: 'bottom', dc: 45, dcGiven: true },
   };
+  // Platelagene (`Ø12 c113`) tolkes i en PLATE: i en bjelke er c/c uten antall nå
+  // «n jern som får plass» (sluttrunden, punkt 1 — egen test i v6-final.test.mjs).
   for (const [line, want] of Object.entries(cases)) {
-    assert.deepEqual(parseShorthand(line, BEAM), want, line);
+    const st = want.mode === 'spacing' ? { ...BEAM, sectionType: 'slab' } : BEAM;
+    assert.deepEqual(parseShorthand(line, st), want, line);
   }
   // Uleselig er en FEIL med forklaring, ikke `null` (tom linje er fortsatt `null`).
   assert.match(parseShorthand('hei', BEAM).error, /No bar size/);
@@ -120,6 +123,14 @@ test('korthånd: differensialkorpus mot origin/master — likt, unntatt klassene
         count('dc50 = d_c (was c/c 50)');
         continue;
       }
+      if (kind === 'beam' && m.mode === 'spacing' && !/\d\s*[ø×x*]/i.test(line)) {
+        // Sluttrunden: c/c uten antall i en bjelke = så mange jern som får plass.
+        assert.equal(n.mode, 'bars', where);
+        assert.equal(n.fit, true, where);
+        assert.equal(n.spacing, m.spacing, where);
+        count('beam Ød c/s = as many bars as fit (was per metre)');
+        continue;
+      }
       if (kind === 'beam' && m.mode === 'spacing' && /\d\s*[ø×x*]/i.test(line)) {
         assert.equal(n.mode, 'bars', where);
         assert.equal(n.spacing, m.spacing, where);
@@ -138,9 +149,11 @@ test('korthånd: differensialkorpus mot origin/master — likt, unntatt klassene
     }
   }
   // Rapporten i sluttmeldingen leser disse tallene; klassene skal finnes.
-  assert.ok(tally.identical > 9000, JSON.stringify(tally));
+  // > 8000: sluttrunden flyttet ~1000 bjelkelinjer `Ø c/c` uten antall til egen klasse.
+  assert.ok(tally.identical > 8000, JSON.stringify(tally));
   for (const k of ['now rejected with a message', 's200 = c/c (was d_c)', 'dc50 = d_c (was c/c 50)',
-    'beam nØd c/s = bar group at c/c (v6; was per metre, count dropped)', 't glued to a number = top (was silently bottom)']) {
+    'beam nØd c/s = bar group at c/c (v6; was per metre, count dropped)', 't glued to a number = top (was silently bottom)',
+    'beam Ød c/s = as many bars as fit (was per metre)']) {
     assert.ok(tally[k] > 0, `${k}: ${JSON.stringify(tally)}`);
   }
 });

@@ -529,6 +529,85 @@ export function rowBarPositions(members = [], geometry = {}, opts = {}) {
 }
 
 /**
+ * Hvor mange jern med senteravstand `layer.spacing` som FÅR PLASS i laget sin rad
+ * (sluttrunden, punkt 1). En bjelke har en bredde, og «Ø12 c/c 200» betyr der «så
+ * mange Ø12 med c/c 200 som får plass» — ikke armering per meter.
+ *
+ * MÅLT før: `Ø12 c200` i en bjelke ble et platelag (`mode: 'spacing'`) med areal
+ * 1000/s·A_jern uansett bredde: 565 mm² i en 400 mm bjelke, jern tegnet utenfor
+ * betongen og alle kontroller grønne.
+ *
+ * - Grensene er de samme som `rowBarPositions` bruker for auto-plassering: jernsentrene
+ *   ligger mellom `y_c ± (bredde/2 − c_side − Ø_bøyle − Ø/2)`, `W` er avstanden mellom
+ *   dem, og `n = floor(W/s) + 1`, sentrert (`y_offset = 0`).
+ * - Deler laget rad med en gruppe som har SAMME c/c, flettes det inn: jernene legges på
+ *   rutenettet forskjøvet s/2 fra den gruppen, og `n` er antallet rutenettpunkter
+ *   innenfor grensene. `y_offset` sentrerer gruppen på de punktene (eks. 1: Ø16 c200
+ *   gir 5 jern, Ø12 c200 i samme rad gir 4 i ±100, ±300).
+ *
+ * @param {object} layer laget slik det står (eller vil stå) i `state.layers`, med `dc`
+ * @param {{b:number, h:number, polygon?:object}} geometry `barGeometry(state)`
+ * @param {object} state hele tilstanden (`cover_side`, bøylene, lagene i raden)
+ * @returns {{count:number, y_offset:number, width:number, inner_width:number,
+ *   interleaved_with:string|null}} `width` = W [mm]; `inner_width` = bredden mellom
+ *   bøylas innersider [mm]
+ */
+export function barsFitAtSpacing(layer = {}, geometry = {}, state = {}) {
+  const s = num(layer.spacing);
+  const dia = num(layer.dia);
+  const opts = barPlacementOpts(state);
+  const coverSide = num(opts.cover_side) || 0;
+  const stirrup = num(opts.stirrup_dia) || 0;
+  const probe = { ...layer, mode: 'bars' };
+  const span = layerSpan(probe, geometry);
+  const yc = span ? (span[0] + span[1]) / 2 : 0;
+  const inner = (span ? (span[1] - span[0]) / 2 : num(geometry.b) / 2) - coverSide - stirrup;
+  const yL = yc - inner + dia / 2;
+  const yR = yc + inner - dia / 2;
+  const W = yR - yL;
+  const out = { count: 1, y_offset: 0, width: W, inner_width: 2 * inner, interleaved_with: null };
+  if (!(s > 0) || !(W >= 0)) return out;
+  const row = sharedRowOf(probe, opts.layers) || [];
+  // Bare en gruppe FORAN laget i raden (`layers`-rekkefølge) er referansen: den første
+  // gruppen med en gitt c/c fyller bredden, de neste flettes inn mellom jernene dens.
+  // Ellers ville `Ø16 c200 + Ø12 c200` latt Ø16 flette seg inn i Ø12 sitt rutenett.
+  const before = row.slice(0, Math.max(0, row.indexOf(probe)));
+  const partner = before.find((l) => hasOwnSpacing(l) && Math.abs(num(l.spacing) - s) < 1e-9);
+  if (partner) {
+    const np = layerBarCount(partner);
+    // Første punkt på rutenettet forskjøvet s/2 fra partnerens jern.
+    const a = yc + (num(partner.y_offset) || 0) - ((np - 1) / 2) * s + s / 2;
+    const j0 = Math.ceil((yL - a) / s - 1e-9);
+    const j1 = Math.floor((yR - a) / s + 1e-9);
+    if (j1 >= j0) {
+      out.count = j1 - j0 + 1;
+      // Rundet til 0,1 mm: flyttallsstøy (1e-14) skal ikke bli en «forskyvning» i fila.
+      out.y_offset = Math.round((a + ((j0 + j1) / 2) * s - yc) * 10) / 10;
+      out.interleaved_with = partner.id;
+      return out;
+    }
+  }
+  out.count = Math.max(1, Math.floor(W / s + 1e-9) + 1);
+  return out;
+}
+
+/**
+ * Et `Ø c/c s`-lag (per meter) i en bjelke gjort om til `n` jern med c/c `s` — så mange
+ * som får plass (`barsFitAtSpacing`). Endringen «Convert to n bars» i lagredigereren og
+ * tallet i advarselen `spacing_layer_in_beam` kommer begge herfra.
+ *
+ * @returns {{mode:'bars', count:number, spacing:number, y_offset?:number}} patch til `updateLayer`
+ */
+export function spacingLayerToBars(layer = {}, geometry = {}, state = {}) {
+  const probe = { ...layer, mode: 'bars' };
+  const layers = (state.layers || []).map((l) => (l.id === layer.id ? probe : l));
+  const fit = barsFitAtSpacing(probe, geometry, { ...state, layers });
+  const patch = { mode: 'bars', count: fit.count, spacing: num(layer.spacing) };
+  patch.y_offset = fit.y_offset ? fit.y_offset : undefined;
+  return patch;
+}
+
+/**
  * Betongintervallet `[y0, y1]` et `bars`-lag fordeles over i et fritt tverrsnitt, eller
  * `null` — både for rektangelet (ingen `geometry.polygon`) og når lagets høyde krysser
  * mer enn ett betongparti. `validate()` leser den samme funksjonen, slik at tegningen,
