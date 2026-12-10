@@ -75,7 +75,7 @@ import { aswPerSpacing, hasSlsCombo, layerArea, layerBarCount, layerDepth, recom
   barPlacementOpts, barPositions, layerRows, layerSpan, minClearBetween, resolveRows, rowLinkProblem, sharedRowId,
   stirrupCoverDia, stirrupKind, STIRRUP_KINDS, barsFitAtSpacing, spacingLayerToBars, legsForKind } from './rebar.js';
 import { activeComboTheta, allowedAnalyses, axialForcesPresent, barGeometry, derived, minShearChord, sectionHeight, sectionPolygon, sectionWidth,
-  thetaFor, validate } from './section.js';
+  singleRowStCheck, thetaFor, validate } from './section.js';
 import { parseSectionDocument, polygonProps, rectanglePolygon, toSectionDocument } from './polygon.js';
 import { drawSection } from './section-draw.js';
 import { createCadOverlay } from './cad-overlay.js';
@@ -101,7 +101,7 @@ import {
   RESULT_VIEW_ENVELOPE,
   prestressStageRows, prestressLossRows,
   shearRowsMode, shearRowLines, shearDetailingRows, stirrupKindLabel, SHEAR_ROW_COLUMNS, shearRowCells,
-  shearMixedFywk, crackSpacingNote,
+  shearMixedFywk, crackSpacingNote, checksWithSingleRowSt, resultStMax, linkShareCheckLabels,
 } from './results.js';
 
 /* ================================================================== *
@@ -1051,7 +1051,7 @@ export function validationDetail(issue, state = {}) {
     }
     case 'stirrup_legs_spacing_exceeds_max': {
       const v = nums(/(\d+(?:\.\d+)?) mm/g);
-      return v.length >= 2 ? `largest gap between legs ${fmtNumber(v[0], 1)} mm > s_t,max = ${fmtNumber(v[1], 1)} mm (EC2 9.2.2(8))` : '';
+      return v.length >= 2 ? `largest gap between legs ${fmtNumber(v[0], 1)} mm > s_t,max = ${fmtNumber(v[1], 1)} mm (EC2 9.2.2(8)) — add inner stirrups or links` : '';
     }
     default:
       return '';
@@ -1236,7 +1236,7 @@ export function shearPanel(result, stirrups = []) {
         ['A<sub>sw</sub>/s,equiv <span class="text-slate-500">(in lowest f<sub>ywk</sub>)</span>', asw(sh.asw_s_equiv), 'mm²/mm']]
       : [['A<sub>sw</sub>/s', asw(sh.asw_s), 'mm²/mm']]),
     ['A<sub>sw</sub>/s,min', asw(sh.asw_s_min), 'mm²/mm'],
-    ['A<sub>sw</sub>/s,required', asw(sh.asw_s_required), 'mm²/mm'],
+    [`A<sub>sw</sub>/s,required${shearMixedFywk(sh) ? ' (at the lowest f<sub>ywk</sub>)' : ''}`, asw(sh.asw_s_required), 'mm²/mm'],
     ['s<sub>l,max</sub>', fmtLength(sh.sl_max, 0), 'mm'],
     ['s<sub>t,max</sub>', fmtLength(sh.st_max, 0), 'mm'],
   ]) + shearRowsHtml(sh, stirrups) + `<p class="text-[11px] text-slate-500 mt-1 leading-snug">V<sub>Rd,c</sub> is never added to ` +
@@ -1575,13 +1575,13 @@ function slsRowDerivation(row) {
       // snittet — uten lag-id-en ville de to sett like ut når de er ulike.
       ['σ<sub>s</sub> into eq. 7.9 — governing layer inside A<sub>c,eff</sub>',
         `${fmtStress(c.sigma_s, 2)} (${esc(c.sigma_s_layer)})`, 'MPa'],
-      ['ε<sub>sm</sub>−ε<sub>cm</sub> — EC2 lign. 7.9', `<b>${fmtNumber(c.eps_sm_eps_cm, 6)}</b> — governing: <b>${esc(c.eps_governing)}</b>`, ''],
-      ['s<sub>r,max</sub> [mm] — EC2 lign. 7.11', `<b>${fmtLength(c.sr_max, 2)}</b> — governing: <b>${esc(c.sr_max_branch)}</b>`, ''],
+      ['ε<sub>sm</sub>−ε<sub>cm</sub> — EC2 Eq. 7.9', `<b>${fmtNumber(c.eps_sm_eps_cm, 6)}</b> — governing: <b>${esc(c.eps_governing)}</b>`, ''],
+      ['s<sub>r,max</sub> [mm] — EC2 Eq. 7.11', `<b>${fmtLength(c.sr_max, 2)}</b> — governing: <b>${esc(c.sr_max_branch)}</b>`, ''],
       // Delt platerad: hvilken jernavstand s grenen bygger på (antakelsen om fletting).
       ...(crackSpacingNote(c)
         ? [['s (bar spacing)', `${fmtLength(c.bar_spacing, 1)} <span class="text-slate-400">— ${esc(crackSpacingNote(c))}</span>`, 'mm']]
         : []),
-      ['w<sub>k</sub> — EC2 lign. 7.8', fmtNumber(c.w_k, 4), 'mm'],
+      ['w<sub>k</sub> — EC2 Eq. 7.8', fmtNumber(c.w_k, 4), 'mm'],
       [
         'w<sub>max</sub>',
         c.w_max === null || c.w_max === undefined
@@ -4774,7 +4774,11 @@ export function createUI(deps) {
           ${shearPanel(result, s.shear?.stirrups || [])}
           <div class="rounded-lg border border-slate-700 bg-slate-900/50 p-3">
             <div class="text-xs text-slate-400 mb-1.5">Checks</div>
-            ${checkRows(result.checks).map((r) => `<div class="flex items-start gap-2 py-1">
+            ${(() => {
+              // s_t-linja også for én bøylerad (sluttrunden): se `checksWithSingleRowSt`.
+              const v = checksWithSingleRowSt(result.checks, singleRowStCheck(s, resultStMax(result)));
+              return checkRows(v.checks, { ...linkShareCheckLabels(result), ...v.labels });
+            })().map((r) => `<div class="flex items-start gap-2 py-1">
               <span class="${r.ok === true ? 'text-emerald-400' : r.ok === false ? 'text-rose-400' : 'text-slate-500'} mt-px">${r.ok === true ? '✓' : r.ok === false ? '✕' : '–'}</span>
               <span class="text-slate-200">${esc(r.label)}</span>
               <span class="text-slate-500 ml-auto num">${esc(r.text)}</span></div>`).join('')}
@@ -4940,7 +4944,7 @@ export function createUI(deps) {
         <div class="svg-fit">${nmDomainSvg(dom, { width: 620, unit: 'px', theme: 'dark' })}</div>
         <p class="text-[11px] text-slate-500 mt-1 num">
           η is the VERTICAL utilisation M<sub>Ed</sub>/M<sub>Rd</sub>(N<sub>Ed</sub>) — the same figure in all three analyses.
-          ${esc(RADIAL_UTILISATION_LABEL)} = ${fmtRatio(rad.eta, 2)}.
+          ${esc(RADIAL_UTILISATION_LABEL)} = ${fmtRatio(rad.eta, 3)}.
         </p></div>`;
     }
     return '';

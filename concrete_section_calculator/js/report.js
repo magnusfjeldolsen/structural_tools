@@ -53,12 +53,17 @@
  */
 
 import { MODULE_NAME, MODULE_VERSION, STRUCTURALCODES_VERSION } from './meta.js';
-import { derived, thetaFor, sectionPolygon, sectionWidth, sectionHeight, layerSummary } from './section.js';
+import { derived, thetaFor, sectionPolygon, sectionWidth, sectionHeight, layerSummary, singleRowStCheck, validate } from './section.js';
 import { derivedMaterials, resolveCreep } from './materials.js';
 import { drawSection, layerLabel } from './section-draw.js';
 import { momentCurvatureSvg, nmDomainSvg, radialUtilisation } from './charts.js';
 import { resolveRows } from './rebar.js';
+import { validationDetail, validationWhere } from './ui.js';
 import {
+  checksWithSingleRowSt,
+  linkShareCheckLabels,
+  messageForCode,
+  resultStMax,
   shearRowsMode,
   shearRowLines,
   shearRowCells,
@@ -478,7 +483,9 @@ function rebarChapter(state, result, props) {
       esc(l.id || `L${i + 1}`),
       esc(labelOf(l)),
       esc(l.edge === 'top' ? 'Top' : 'Bottom'),
-      fmtLength(l.dc, 0),
+      // Én desimal, som skjermen: d_c = 51,5 mm for Ø12 med Ø10-bøyle og 35 mm overdekning
+      // sto som «52» og stemte ikke med d i neste kolonne.
+      fmtLength(l.dc, 1),
       fmtArea(s.area),
       fmtLength(s.z, 1),
       fmtLength(s.d, 1),
@@ -810,13 +817,26 @@ function shearSection(result, state = {}) {
       s.asw_s_min === null || s.asw_s_min === undefined ? DASH : fmtNumber(s.asw_s_min, 4),
     ],
     [
-      'A_sw/s,required [mm²/mm]',
+      // Blandet f_ywk: motoren regner kravet med den LAVESTE f_ywk (som `asw_s_equiv`),
+      // og etiketten må si det — ellers sammenliknes det med rå Σ A_sw/s.
+      `A_sw/s,required [mm²/mm]${shearMixedFywk(s) ? ' (at the lowest f_ywk)' : ''}`,
       s.asw_s_required === null || s.asw_s_required === undefined
         ? DASH
         : fmtNumber(s.asw_s_required, 4),
     ],
     ['s_l,max [mm]', fmtLength(s.sl_max, 0)],
     ['s_t,max [mm]', fmtLength(s.st_max, 0)],
+    // ÉN bøylerad (sluttrunden, punkt 6): s_t og 9.2.2(8)-linja står også her. MÅLT før:
+    // eksempel 4 trykket s_t,max = 221 mm uten s_t, og papiret sa ingenting om at de to
+    // beina sto 918 mm fra hverandre.
+    ...(() => {
+      const one = shearRowsMode(s) ? null : singleRowStCheck(state || {}, s.st_max);
+      return one
+        ? [['s_t, largest spacing between legs [mm]', fmtLength(one.st_actual, 0)],
+          ['s_t ≤ s_t,max (EC2 9.2.2(8)) [mm]',
+            `${fmtNumber(one.st_actual, 0)} / ${fmtNumber(one.st_max, 0)} — ${esc(checkTextV6(one.ok))}`]]
+        : [];
+    })(),
   ];
   const note =
     `<p class="note">V_Rd,c is never added to V_Rd,s (EC2 6.2.3(2)); the governing mode ` +
@@ -913,7 +933,9 @@ function resultChapter(state, result) {
   const shearBadge = shearCombo
     ? `<div class="result-main result-shear" data-level="${esc(shearStatus.level)}">` +
       `<span class="result-label">${esc(SHEAR_UTILISATION_LABEL)}</span>` +
-      `<span class="result-value">V ${fmtRatio(etaShear, 2)}</span></div>`
+      // Tre desimaler, som η ved siden av (sluttrunden): «η 0.765 · η_V 0.77» så ut
+      // som to ulike avrundingsregler for samme slags tall.
+      `<span class="result-value">${fmtRatio(etaShear, 3)}</span></div>`
     : '';
 
   const head =
@@ -1037,7 +1059,11 @@ function resultChapter(state, result) {
 
   const checks = table(
     ['Check', 'Status'],
-    checkRows(result.checks || {}).map((c) => [esc(c.label), esc(c.text)])
+    (() => {
+      // s_t-linja også for én bøylerad (sluttrunden), samme som skjermen.
+      const v = checksWithSingleRowSt(result.checks || {}, singleRowStCheck(state || {}, resultStMax(result)));
+      return checkRows(v.checks, { ...linkShareCheckLabels(result), ...v.labels });
+    })().map((c) => [esc(c.label), esc(c.text)])
   );
 
   const modeNote = fs && failureModeNote(fs.failure_mode)
@@ -1172,7 +1198,7 @@ function slsChapter(state, result) {
     ['φ_ef', `${fmtNumber(sls.phi_ef, 2)} (${creepOrigin})`],
     ['E_cm [MPa]', fmtStress(sls.Ecm, 0)],
     ['E_c,eff = E_cm/(1+φ_ef) [MPa]', fmtStress(sls.Ec_eff, 0)],
-    ['α_e = E_s/E_cm — EC2 7.3.4(2), lign. 7.9', fmtRatio(sls.alpha_e, 4)],
+    ['α_e = E_s/E_cm — EC2 7.3.4(2), Eq. 7.9', fmtRatio(sls.alpha_e, 4)],
     ['f_ct,eff = f_ctm [MPa]', fmtStress(sls.f_ct_eff, 2)],
     ['Exposure class', sls.exposure_class ? esc(sls.exposure_class) : DASH],
     wMaxRow,
@@ -1318,7 +1344,7 @@ function slsRowSection(row) {
         // i andre rader), men lar verdien stå urørt fordi kalleren her
         // allerede har formatert og escapet den (samme kontrakt som resten
         // av rapporten bruker for `<b>`/`<i>` i tabellverdier).
-        'h_c,eff [mm] (spec §3.3, EC2 7.3.2(3))',
+        'h_c,eff [mm] (EC2 7.3.2(3))',
         `<b>${fmtLength(c.h_c_eff, 3)}</b> — governing: <b>${esc(c.h_c_eff_governing)}</b> ` +
         `(2.5(h−d)=${fmtLength(c.h_c_eff_candidates?.['2.5(h-d)'], 1)}, ` +
         `(h−x)/3=${fmtLength(c.h_c_eff_candidates?.['(h-x)/3'], 1)}, h/2=${fmtLength(c.h_c_eff_candidates?.['h/2'], 1)})`,
@@ -1327,28 +1353,28 @@ function slsRowSection(row) {
       ['A_s,eff, tension layers inside A_c,eff [mm²]', fmtArea(c.A_s_eff, 1)],
       ['Layers inside A_c,eff', c.layers_in_zone?.length ? esc(c.layers_in_zone.join(', ')) : DASH],
       ['ρ_p,eff = A_s,eff/A_c,eff — EC2 7.10', fmtNumber(c.rho_p_eff, 6)],
-      ['α_e — EC2 7.3.4(2), lign. 7.9 (E_cm, never E_c,eff)', fmtRatio(c.alpha_e, 4)],
-      ['k_t — EC2 lign. 7.9 (0.4: this is the long-term, quasi-permanent case)', fmtNumber(c.k_t, 2)],
+      ['α_e — EC2 7.3.4(2), Eq. 7.9 (E_cm, never E_c,eff)', fmtRatio(c.alpha_e, 4)],
+      ['k_t — EC2 Eq. 7.9 (0.4: this is the long-term, quasi-permanent case)', fmtNumber(c.k_t, 2)],
       ['σ_s, governing tension layer inside A_c,eff [MPa]', `${fmtStress(c.sigma_s, 3)} (${esc(c.sigma_s_layer)})`],
       [
-        'ε_sm−ε_cm [–] — EC2 lign. 7.9',
+        'ε_sm−ε_cm [–] — EC2 Eq. 7.9',
         `<b>${fmtNumber(c.eps_sm_eps_cm, 6)}</b> — governing: <b>${esc(c.eps_governing)}</b> ` +
         `(main term=${fmtNumber(c.eps_equation, 6)}, floor 0.6σ_s/E_s=${fmtNumber(c.eps_floor, 6)})`,
       ],
       ['ε_1, outer tension face', fmtStrainPermille(c.eps_1, 4)],
       ['ε_2, opposite face', fmtStrainPermille(c.eps_2, 4)],
-      ['ε_r = max(0,ε_2)/ε_1, into k2 — EC2 lign. 7.13', fmtRatio(c.eps_r, 4)],
+      ['ε_r = max(0,ε_2)/ε_1, into k2 — EC2 Eq. 7.13', fmtRatio(c.eps_r, 4)],
       ['k1 (bond) / k2 / k3 / k4 — EC2 7.3.4', `${fmtNumber(c.k1, 3)} / ${fmtNumber(c.k2, 3)} / ${fmtNumber(c.k3, 3)} / ${fmtNumber(c.k4, 3)}`],
       ['c — cover to the outermost bar surface [mm]', fmtLength(c.c, 2)],
-      ['φ_eq = Σn·φ²/Σn·φ — EC2 lign. 7.12 [mm]', fmtLength(c.phi_eq, 2)],
+      ['φ_eq = Σn·φ²/Σn·φ — EC2 Eq. 7.12 [mm]', fmtLength(c.phi_eq, 2)],
       ['Bar spacing s [mm]', fmtLength(c.bar_spacing, 1) + (crackSpacingNote(c) ? ` — ${esc(crackSpacingNote(c))}` : '')],
       ['Spacing threshold 5(c+φ/2) [mm]', fmtLength(c.spacing_threshold, 1)],
       [
-        's_r,max [mm] — EC2 lign. 7.11',
+        's_r,max [mm] — EC2 Eq. 7.11',
         `<b>${fmtLength(c.sr_max, 3)}</b> — governing: <b>${esc(c.sr_max_branch)}</b> ` +
         `(close=${fmtLength(c.sr_max_close, 2)}, far=${fmtLength(c.sr_max_far, 2)})`,
       ],
-      ['w_k = s_r,max·(ε_sm−ε_cm) — EC2 lign. 7.8 [mm]', fmtNumber(c.w_k, 6)],
+      ['w_k = s_r,max·(ε_sm−ε_cm) — EC2 Eq. 7.8 [mm]', fmtNumber(c.w_k, 6)],
       ['w_max [mm]', c.w_max === null ? `${DASH} (${esc(slsReasonText(c.ok_reason))})` : fmtLength(c.w_max, 2)],
       ['Utilisation w_k/w_max [–]', fmtRatio(c.utilisation, 4)],
       ['w_k ≤ w_max', checkText(c.ok)],
@@ -1622,10 +1648,30 @@ function methodChapter(state, result) {
       )
     : `<h4>Warnings from the calculation</h4><p class="muted">No warnings.</p>`;
 
+  // INNDATAKONTROLLENE (sluttrunden, punkt 6): advarslene `validate()` gir står på papiret
+  // i sin egen del, med samme engelske tekst og de samme tallene som skjermen. MÅLT før:
+  // eksempel 4 sin s_t-advarsel fantes bare på skjermen — rapporten var taus.
+  let inputIssues = [];
+  try { inputIssues = validate(state || {}); } catch { inputIssues = []; }
+  const inputHtml = `<h4>Warnings from the input checks</h4>` + (inputIssues.length
+    ? table(
+      ['Severity', 'Message', 'Code'],
+      inputIssues.map((i) => {
+        const detail = validationDetail(i, state || {});
+        return [
+          esc(i.severity === 'error' ? 'Error' : 'Warning'),
+          esc(messageForCode(i.code)) + validationWhere(i, state || {})
+            + (detail ? `<br><span class="muted text-xs">${esc(detail)}</span>` : ''),
+          `<code>${esc(i.code)}</code>`,
+        ];
+      })
+    )
+    : '<p class="muted">No warnings.</p>');
+
   return chapter(
     8,
     'Assumptions and method',
-    `<ul class="method">${items.join('')}</ul>${warnHtml}`
+    `<ul class="method">${items.join('')}</ul>${inputHtml}${warnHtml}`
   );
 }
 

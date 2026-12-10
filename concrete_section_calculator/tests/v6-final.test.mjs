@@ -13,7 +13,9 @@ import {
   stirrupLegPositions,
 } from '../js/rebar.js';
 import { drawSection, stirrupGeometry } from '../js/section-draw.js';
-import { barGeometry, validate } from '../js/section.js';
+import { barGeometry, singleRowStCheck, validate } from '../js/section.js';
+import { buildReportHtml } from '../js/report.js';
+import { checkRows, checksWithSingleRowSt, CODE_MESSAGES, resultStMax } from '../js/results.js';
 import { fromDocument } from '../js/serialize.js';
 import { createStore } from '../js/store.js';
 import {
@@ -374,4 +376,62 @@ test('11: «? all shorthand» er en knapp som åpner hjelpen', () => {
   const setup = src.slice(src.indexOf('function setupShorthand'), src.indexOf('function setupShorthand') + 800);
   assert.match(setup, /closest\?\.\('\[data-sh-help\]'\)/);
   assert.match(setup, /\$\('#help'\)\?\.classList\.remove\('hidden'\)/);
+});
+
+/* ------------------------------------------------------------------ *
+ * 6, 7, 12. Rapporten og kontrollene
+ * ------------------------------------------------------------------ */
+
+const fixture = (name) => JSON.parse(readFileSync(here(`fixtures/v6-result-${name}.json`), 'utf8'));
+const plain = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&gt;/g, '>').replace(/\s+/g, ' ');
+
+test('6/7: eksempel 4 — s_t-linja for én rad, Not OK, og samlet vurdering Not OK', () => {
+  const st = exampleState('ex4-reference-single-group');
+  const res = fixture('ex4-reference-single-group');
+  assert.ok(!('stirrup_transverse_spacing_ok' in res.checks), 'motoren sender ikke nøkkelen for én rad');
+  assert.equal(res.checks.all_ok, true, 'motorens svar er uendret');
+  const one = singleRowStCheck(st, resultStMax(res));
+  assert.ok(Math.abs(one.st_actual - 918) < 1, String(one.st_actual));
+  assert.equal(one.ok, false);
+  const v = checksWithSingleRowSt(res.checks, one);
+  const rows = checkRows(v.checks, v.labels);
+  const line = rows.find((r) => r.key === 'stirrup_transverse_spacing_ok');
+  assert.equal(line.label, 'Transverse leg spacing s_t ≤ s_t,max (EC2 9.2.2(8)): 918 mm / 221 mm');
+  assert.equal(line.text, 'Not OK');
+  assert.equal(rows.find((r) => r.key === 'all_ok').text, 'Not OK');
+  // Rapporten: egen del for inndatakontrollene, s_t i skjærtabellen, og kontrollinja.
+  const txt = plain(buildReportHtml(st, res));
+  assert.match(txt, /Warnings from the input checks Severity Message Code Warning The largest spacing between neighbouring stirrup legs/);
+  assert.match(txt, /largest gap between legs 918\.0 mm > s_t,max = 221\.3 mm \(EC2 9\.2\.2\(8\)\) — add inner stirrups or links/);
+  assert.match(txt, /s_t ≤ s_t,max \(EC2 9\.2\.2\(8\)\) \[mm\] 918 \/ 221 — Not OK/);
+  assert.match(txt, /Overall assessment Not OK/);
+});
+
+test('7: s_t-linja kommer ikke for flere rader (motoren sender den) eller for en smal bjelke som holder', () => {
+  const res = fixture('ex2-beam-interleaved-and-link');
+  const st = exampleState('ex2-beam-interleaved-and-link');
+  assert.equal(singleRowStCheck(st, resultStMax(res)), null);
+  const narrow = createStore().getState();
+  const ok = singleRowStCheck(narrow, 300);
+  assert.equal(ok.ok, true);
+  const v = checksWithSingleRowSt({ all_ok: true }, ok);
+  assert.equal(v.checks.all_ok, true);
+});
+
+test('7: s_t-meldingen snakker ikke om «more than two legs» og gir et råd', () => {
+  const m = CODE_MESSAGES.stirrup_legs_spacing_exceeds_max;
+  assert.ok(!/more than two legs|inner legs/.test(m), m);
+  assert.match(m, /add inner stirrups or links/);
+});
+
+test('12: rapportpuss — d_c med én desimal, ingen løs «V», engelske likningsnavn, laveste f_ywk', () => {
+  const html1 = buildReportHtml(exampleState('ex1-wide-beam-two-groups'), fixture('ex1-wide-beam-two-groups'));
+  assert.ok(!/result-value">V /.test(html1));
+  assert.ok(!/lign\.|spec §/.test(html1));
+  assert.match(plain(html1), /L1 5Ø16 c\/c 200 — same row as L2 Bottom 53\.0 1005/);
+  assert.match(plain(html1), /η = M_Ed \/ M_Rd\(N_Ed\) 0\.765 η_V = V_Ed \/ V_Rd 0\.765/);
+  const html3 = buildReportHtml(exampleState('ex3-mixed-fywk'), fixture('ex3-mixed-fywk'));
+  assert.match(plain(html3), /A_sw\/s,required \[mm²\/mm\] \(at the lowest f_ywk\)/);
+  const html2 = plain(buildReportHtml(exampleState('ex2-beam-interleaved-and-link'), fixture('ex2-beam-interleaved-and-link')));
+  assert.match(html2, /Closed stirrups carry ≥ 0\.5·V_Ed \(EC2 9\.2\.2\(4\)\): V_Rd,s,closed [\d.]+ kN \/ 0\.5·V_Ed [\d.]+ kN/);
 });

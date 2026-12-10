@@ -1085,8 +1085,9 @@ test('skjærmerket viser η_V ved siden av η_M, EGET tall, ikke slått sammen (
     const ch5 = chapterBody(buildReportHtml(BEAM_STATE, res), 5);
     assert.match(ch5, /class="result-main result-shear"/, name);
     assert.match(ch5, /η_V = V_Ed \/ V_Rd/, name);
-    assert.ok(ch5.includes(`V ${SHEAR.utilisation.toFixed(2)}`),
-      `${name}: V_Ed/V_Rd fra fixturen, avrundet til 2 desimaler`);
+    // Uten en løs «V» foran tallet (sluttrunden): merkelappen sier allerede η_V.
+    assert.ok(ch5.includes(`<span class="result-value">${SHEAR.utilisation.toFixed(3)}</span>`),
+      `${name}: V_Ed/V_Rd fra fixturen, avrundet til 3 desimaler som η`);
     // η_M (hovedtallet) skal FORTSATT stå, uendret av at skjæret er lagt til.
     assert.match(ch5, /η = M_Ed \/ M_Rd\(N_Ed\)/, name);
   }
