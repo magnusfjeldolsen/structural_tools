@@ -76,11 +76,18 @@ Eksisterende felt beholdes: `id, dia, spacing, legs, fywk, alpha`. Nytt:
 - **Beinposisjoner** — én funksjon, f.eks. `stirrupLegPositions(state)` →
   `[{row_id, y, dia, spacing, fywk}]`: ytre bein ved `±(b/2 − cover_side − Ø/2)`;
   automatiske indre bein fordelt jevnt over bredden mellom ytterbeina, samlet for alle
-  rader. Bein i `inner`/`link`-rader går ALLTID til nærmeste ledige jern i ytterste
-  strekkrad (beinet omfar jernet), uten avstandsvindu; hjørnejern som ligger an mot den
-  ytre bøyla er tatt av den, og finnes det færre ledige jern enn bein, beholder resten
-  sin jevne plass. Ekstra bein i en enkelt `outer`-rad med `legs > 2` snappes som før,
-  bare innenfor `min(pitch/2, 1,5·(Ø_jern + Ø_bøyle)/2)`. `leg_y` overstyrer for sin rad.
+  rader. **Tildelingen er symmetrisk** (gjennomgangsrunden): lukkede bøyler (2 bein per
+  `inner`-bøyle) legges som nabopar utenfra og inn, vekselvis venstre og høyre side — to
+  indre bøyler gir venstre og høyre bøyle, én gir `[−x, +x]`, et odde antall lar den siste
+  ta det innerste speilparet; den ytre radens ekstra bein legges som speilpar ytterst;
+  bindere og odde bein går til de midterste plassene (nærmest midten først, ved likhet
+  venstre). Bein i `inner`/`link`-rader går ALLTID til nærmeste ledige jern i den
+  **laveste jernraden** (jernene med lavest `z` og raden de hører til — ikke «strekkraden»,
+  som avhenger av lasten), uten avstandsvindu; hjørnejern som ligger an mot den ytre
+  bøyla er tatt av den. Snappingen går i speilpar, utenfra og inn: et par snappes begge
+  eller ingen, så bøyla aldri blir skjev av at det bare finnes ett ledig jern. Ekstra
+  bein i en enkelt `outer`-rad med `legs > 2` snappes som før, bare innenfor
+  `min(pitch/2, 1,5·(Ø_jern + Ø_bøyle)/2)`. `leg_y` overstyrer for sin rad.
 - **Overdekning**: `stirrupCoverDia` (loddrett, inngår i `dc`) = største Ø blant de
   LUKKEDE radene (`outer`/`inner`) — jernene hviler på dem. `link` teller ikke. Sideveis
   innrykk bruker `outer`-radens Ø. Med bare én rad er begge lik dagens verdi.
@@ -97,6 +104,10 @@ feltet, slik at gamle payloader er bit-identiske.
 beregnede beinposisjonene for raden). For å holde gamle payloader bit-identiske sendes
 `kind`/`leg_y` **bare når det er mer enn én rad eller `leg_y`/`kind` avviker fra dagens
 enkle tilfelle**. Motoren skal tåle at feltene mangler og da oppføre seg som i dag.
+**Fritt tverrsnitt** sender `kind`, men aldri `leg_y`: beina fordeles over det omskrevne
+rektangelet og er meningsløse i et T- eller hulsnitt; uten `leg_y` kontrollerer motoren
+ikke `s_t`. Radene bygges ett sted (`section.js:stirrupPayloadRows`), som `validate()`
+også leser.
 
 ## 3. Motor (Python)
 
@@ -114,14 +125,26 @@ med test at to grupper i samme rad med ulik Ø gir `M_Rd` lik håndregning med t
   prinsipp for `asw_s_required`.
 - `s_l,max = 0,75·d·(1+cot α)` (9.2.2(6)), **per rad**: en rad med `s_i > s_l,max`
   telles IKKE i `V_Rd,s` (trykkdiagonaler kan passere mellom bøylene), og gir advarsel
-  `stirrup_row_ignored_spacing`. `stirrup_spacing_ok` er sann når minst én rad oppfyller
-  kravet og ingen rad er holdt utenfor. Med én rad: samme tall og samme sjekk som i dag
-  (i dag telles raden selv om sjekken feiler — den oppførselen beholdes for én rad, slik
-  at eksisterende fixturer står). Antakelsen dokumenteres i svaret.
-- `s_t,max = min(0,75·d, 600)` (9.2.2(8)): kontrolleres mot største avstand mellom
-  nabobein i `leg_y` samlet over alle rader. Nytt resultatfelt `st_actual` (største
-  beinavstand) og sjekk `stirrup_transverse_spacing_ok`. Mangler `leg_y` (gammel
-  payload): regnes som i dag.
+  `stirrup_row_ignored_spacing`. `stirrup_spacing_ok` er sann når hver TELLENDE rad
+  oppfyller kravet (gjennomgangsrunden: en utelatt rad feiler ikke lenger kontrollen eller
+  `all_ok`); oppfyller ingen brukbar rad kravet, telles alle og kontrollen feiler. Med én
+  rad: samme tall og samme sjekk som i dag.
+- **Tellende rad**: `Ø > 0`, `bein > 0`, `s > 0`, positiv `f_ywk` (arvet fra første rad
+  som har en) og s_l,max som over. Ugyldige rader gir hver sin advarsel
+  (`stirrup_row_invalid`, `stirrup_row_spacing_invalid`, `stirrup_row_no_fywk`); `leg_y`
+  med feil lengde ignoreres (`stirrup_row_leg_y_mismatch`); ingen ytre rad gir
+  `stirrup_no_outer_row`.
+- `s_t,max = min(0,75·d, 600)` (9.2.2(8)): største gap mellom nabobein i den TETTESTE
+  serien — tellende rader med minst c/c, lik c/c slått sammen — der spennet ALLTID måles
+  mellom stegets sider (den ytre radens ytterste bein), også når den ytre raden ikke selv
+  er i serien. Nytt resultatfelt `st_actual` og sjekk `stirrup_transverse_spacing_ok`
+  (ubesvart med grunn når beina mangler). Mangler `leg_y` (gammel payload, fritt
+  tverrsnitt): ingen s_t-kontroll. Samme regel i `section.js:stirrupStActual`; felles
+  fasit `tests/fixtures/v6-st-cases.json`.
+- **9.2.2(4)**: lukkede rader (`outer`/`inner`) skal bære minst β3 = 0,5 (anbefalt verdi)
+  av den nødvendige skjærarmeringen: `V_Rd_s_closed ≥ 0,5·V_Ed` når `V_Ed > V_Rd,c` og det
+  finnes tellende bindere. Sjekk `stirrup_link_share_ok`, advarsel `stirrup_link_share_low`.
+- `asw_s_equiv = Σ(A_sw,i/s_i·f_ywk,i)/f_ywk,min` rapporteres ved siden av `asw_s_min`.
 - Resultat per kombinasjon får `rows: [{id, kind, asw_s, fywd, V_Rd_s, spacing, sl_ok, counted}]`
   ved siden av dagens felt. Eksisterende felt beholder navn og betydning.
 
@@ -138,8 +161,15 @@ med test at to grupper i samme rad med ulik Ø gir `M_Rd` lik håndregning med t
   `s/2` i stedet for å tegne jernene oppå hverandre). SLS-`s` for delt rad i plate:
   største nabogap i den flettede plasseringen (samme regel som §3.3).
 - **«Regn som bred bjelke»**: knapp i Slab som bytter til Beam med `b = 1000`, og gjør
-  `Ø c/c s`-lag om til `count = round(1000/s)` med `spacing = s` bevart, slik at
-  jernene ligger på samme sted. Legger til standard ytre bøyle.
+  hvert `Ø c/c s`-lag om til `count = round(1000/s)` (areal bevart opp til avrundingen).
+  Et lag alene i sin rad beholder c/c når rutenettet får plass innenfor bøylen, ellers
+  automatisk; lag i delt rad flettes automatisk (uten c/c/offset). Én ytre standardbøyle
+  med c/c fra s_l,max (rundet ned til 25, maks 200). Returnerer et sammendrag (areal før/
+  etter per lag, hvilke som ble automatiske). En parkert bjelke erstattes bare med
+  `overwriteParkedBeam: true` (`hasParkedBeam()` sier om det finnes en).
+- SLS-`s` for delte striperader: to like c/c → `s/2` (antatt perfekt forskjøvet); to
+  ulike → minste c/c (eksakt); tre eller flere → grenser `[1/Σ(1/s_i), min s_i]`, og når
+  de ligger på hver sin side av `5(c + Ø/2)` tas den største `s_r,max`.
 - **Custom**: ingen ny funksjon. `row_with`/c-c virker der `layerSpan` gir ett entydig
   betongparti; bøylerader regnes (motoren er geometriuavhengig) men tegnes ikke, som i
   dag. Ingen regresjon i custom-testene.
@@ -195,8 +225,9 @@ Eksempel 1 og 4 var først 1000 × 300. Da er d ≈ 248 og s_l,max = 0,75·d ≈
 (EC2 9.2.2(6)), og appen nekter å regne; derfor h = 350 (s_l,max ≈ 223). Eksempel 4 har
 Ø12 og ikke Ø10 fordi to bein Ø10 c200 over b = 1000 gir A_sw/s = 0,785 < 0,876
 (ρ_w,min, 9.2.2(5)). NB: eksempel 4 har s_t = 918 mm mellom de to beina, over
-s_t,max = 221 mm (9.2.2(8)); verken validering eller motor kontrollerer s_t for én rad
-med to bein (oppførselen fra før v6), så det vises ikke som brudd.
+s_t,max = 221 mm (9.2.2(8)). Motoren kontrollerer ikke s_t for én rad i gammel form, men
+`validate()` gir siden gjennomgangsrunden advarselen `stirrup_legs_spacing_exceeds_max`
+også med to bein — eksempel 4 bærer nøyaktig den ene advarselen.
 
 Appens payload for hvert eksempel lagres i `tests/fixtures/payload-v6-*.json`
 (`tests/gen-v6-example-payloads.mjs`) og kjøres gjennom CPython-motoren mot
