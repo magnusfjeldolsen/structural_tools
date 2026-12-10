@@ -36,8 +36,11 @@
  *     Den er den eneste stedet utsnitt og målestokk bestemmes; `drawSection()`
  *     spør den og tegner. Endres marginene, endres begge samtidig.
  *
- *  6. **Bøyler (endringsrunde 4, §5.3) er bevisst NEDTONET og bruker bare
- *     `stirrups[0]`.** `state.shear.stirrups` er en liste fordi ulike rader
+ *  6. **Bøyler (endringsrunde 4, §5.3) er bevisst NEDTONET.** Fra v6 (sak #102)
+ *     tegnes ALLE bøyleradene i samme snitt — ytre, indre og bindere, se
+ *     `stirrupRowsGeometry` — og teksten under gjelder bare det enkle oppsettet
+ *     med én rad, som tegnes tegn for tegn som før. Opprinnelig: bare
+ *     `stirrups[0]`. `state.shear.stirrups` er en liste fordi ulike rader
  *     langs bjelkens lengde kan ha ulik senneavstand (se `rebar.js`), men én
  *     tverrsnittstegning kan bare vise ÉN fysisk bøyle om gangen — radene er
  *     alternative soner, ikke bøyler som eksisterer samtidig i samme snitt.
@@ -51,7 +54,8 @@
  */
 
 import {
-  barPlacementOpts, barPositions, outerStirrupIndex, stirrupLegPositions,
+  barPlacementOpts, barPositions, isSimpleStirrupSetup, layerRows, outerStirrupIndex,
+  stirrupKind, stirrupLegPositions,
 } from './rebar.js';
 // `sectionWidth` og ALDRI `state.geometry.b`: plata regnes per meter, og for
 // `sectionType === 'slab'` returnerer `sectionWidth` 1000 uansett hva som ligger
@@ -347,14 +351,49 @@ function clipId(d) {
  * lite setter tekst utenfor arket.
  */
 function widestLabel(state) {
-  const layers = Array.isArray(state?.layers) ? state.layers : [];
   let widest = 0;
-  for (const layer of layers) {
-    for (const line of layerLabelLines(layer)) {
+  for (const group of labelGroups(state)) {
+    for (const line of group.lines) {
       widest = Math.max(widest, line.text.length * line.size * GLYPH_W);
     }
   }
   return widest;
+}
+
+/**
+ * MERKELAPPENE, gruppert per RAD (v6 §5).
+ *
+ * Grupper i samme rad (Ø16 og Ø12 flettet) har nesten lik `z` — 2 mm fra hverandre
+ * — og to merkelapper i samme høyde ville blitt skrevet oppå hverandre. En delt rad
+ * får derfor ÉN merkelapp: «5Ø16 + 4Ø12» og «dc = 43 / 41 mm», gruppene i samme
+ * rekkefølge på begge linjene, så hver gruppes `dc` kan leses.
+ *
+ * Et lag alene i sin rad er sin egen gruppe med `layerLabelLines(layer)` uendret, i
+ * `state.layers`-rekkefølge — figuren for et snitt uten delte rader er tegn for tegn
+ * den gamle. `widestLabel` og tegneløkka leser begge herfra (samme grunn som
+ * `layerLabelLines`: plassen og teksten skal ikke kunne bli to regnestykker).
+ */
+function labelGroups(state) {
+  const layers = Array.isArray(state?.layers) ? state.layers.filter(Boolean) : [];
+  const rows = layerRows(layers);
+  const rowOf = new Map();
+  for (const row of rows) for (const l of row.layers) rowOf.set(l, row);
+  const out = [];
+  for (const layer of layers) {
+    const row = rowOf.get(layer);
+    if (!row || row.layers.length < 2) {
+      out.push({ layers: [layer], lines: layerLabelLines(layer) });
+    } else if (row.layers[0] === layer) {
+      out.push({
+        layers: row.layers,
+        lines: [
+          { text: row.layers.map(layerLabel).join(' + '), size: FS_LABEL },
+          { text: `dc = ${row.layers.map((l) => fmt(Number(l?.dc) || 0, 0)).join(' / ')} mm`, size: FS_DIM },
+        ],
+      });
+    }
+  }
+  return out;
 }
 
 /**
@@ -655,6 +694,111 @@ export function stirrupGeometry(state) {
   };
 }
 
+/**
+ * `stirrupRowsGeometry(state) -> {rows, label} | null` — bøyleradene UTENOM den ytre
+ * (v6 §1.2/§5), som rene tall. `null` for det enkle oppsettet fra før v6 (én ytre
+ * rad uten manuelle bein): da tegnes figuren nøyaktig som før, og `stirrupGeometry`
+ * alene beskriver den.
+ *
+ * Beinas `y` kommer fra `stirrupLegPositions` — SAMME tall som payloadens `leg_y` og
+ * `s_t`-kontrollen. Figuren legger aldri et bein et annet sted enn motoren regner med;
+ * den flytter bare STREKEN en bøyeradius til siden der beinet går rundt et jern
+ * (samme grep som den ytre bøylas indre bein), slik at jernet ligger i bøyen.
+ *
+ *  - `inner`: beina parvis, venstre mot høyre (1–2, 3–4, …), som lukkede rektangler.
+ *    Topp og bunn som den ytre bøylen, men trukket `INNER_INSET·Ø` inn, så to streker
+ *    som ellers ville ligget oppå hverandre fortsatt kan skilles.
+ *  - `link`: hvert bein en loddrett strek med en liten krok i hver ende.
+ *
+ * `label` er bøyleetiketten for HELE oppsettet: like rader slås sammen
+ * («Ø10 c/c 200 + 2 × inner Ø10 c/c 200»), og summen av bein står til slutt.
+ */
+const INNER_INSET = 0.6;
+
+export function stirrupRowsGeometry(state) {
+  const list = Array.isArray(state?.shear?.stirrups) ? state.shear.stirrups : [];
+  if (!list.length || isSimpleStirrupSetup(state || {})) return null;
+  const outer = stirrupGeometry(state);
+  if (!outer) return null;
+  const outerAt = outerStirrupIndex(state || {});
+  const stIndex = outerAt >= 0 ? outerAt : 0;
+  const bars = allBars(state);
+  const legs = stirrupLegPositions(state || {}, drawGeometry(state));
+
+  // Bøyeradiusen der beinet går rundt et jern: jernet med SAMME y (beinet er snappet
+  // til det), ellers ingen bøy.
+  const barAt = (y, pick) => {
+    const on = bars.filter((b) => Math.abs(b.y - y) < 1e-9);
+    if (!on.length) return null;
+    return on.reduce((a, b) => (a === null || pick(b, a) ? b : a), null);
+  };
+
+  const rows = [];
+  list.forEach((st, i) => {
+    if (i === stIndex) return;
+    const kind = stirrupKind(st, i);
+    const dia = Math.max(0, Number(st?.dia) || 0);
+    const ys = legs.filter((l) => l.row_index === i).map((l) => l.y).sort((a, b) => a - b);
+    const inset = INNER_INSET * dia;
+    const z0 = outer.z0 + inset;
+    const z1 = outer.z1 - inset;
+    if (kind === 'inner') {
+      const boxes = [];
+      for (let k = 0; k + 1 < ys.length; k += 2) {
+        const ya = ys[k];
+        const yb = ys[k + 1];
+        const barA = barAt(ya, (b, a) => b.z < a.z);
+        const barB = barAt(yb, (b, a) => b.z < a.z);
+        const rA = barA ? (barA.dia + dia) / 2 : 0;
+        const rB = barB ? (barB.dia + dia) / 2 : 0;
+        const r0 = Math.max(rA, rB);
+        const radius = Math.max(0, Math.min(r0 > 0 ? r0 : 2 * dia, (z1 - z0) / 2, (yb - ya + rA + rB) / 2));
+        boxes.push({ ya, yb, y0: ya - rA, y1: yb + rB, z0, z1, radius });
+      }
+      // Et oddetall bein i en indre rad er en valideringsfeil; det siste tegnes som et
+      // rett bein, så figuren ikke skjuler at det finnes.
+      const loose = ys.length % 2 === 1 ? [ys[ys.length - 1]] : [];
+      rows.push({ id: st.id, index: i, kind, dia, legY: ys, boxes, loose, z0, z1 });
+    } else {
+      const links = ys.map((y) => {
+        const bot = barAt(y, (b, a) => b.z < a.z);
+        const top = barAt(y, (b, a) => b.z > a.z);
+        const rBot = bot && bot.z < 0 ? (bot.dia + dia) / 2 : 0;
+        const rTop = top && top.z > 0 ? (top.dia + dia) / 2 : 0;
+        return {
+          y,
+          bottom: rBot > 0 ? { z: bot.z, radius: rBot } : null,
+          top: rTop > 0 ? { z: top.z, radius: rTop } : null,
+        };
+      });
+      rows.push({ id: st.id, index: i, kind, dia, legY: ys, links, z0, z1 });
+    }
+  });
+
+  return { rows, label: stirrupSetupLabel(list, stIndex) };
+}
+
+/** Bøyleetiketten for et oppsett med flere rader — se `stirrupRowsGeometry`. */
+function stirrupSetupLabel(list, stIndex) {
+  const desc = (st, i) => {
+    const kind = stirrupKind(st, i);
+    const base = `Ø${fmt(Number(st?.dia) || 0, 0)} c/c ${fmt(Number(st?.spacing) || 0, 0)}`;
+    return i === stIndex || kind === 'outer' ? base : `${kind} ${base}`;
+  };
+  const parts = [];
+  const counts = new Map();
+  list.forEach((st, i) => {
+    const key = desc(st, i);
+    if (!counts.has(key)) { counts.set(key, 0); parts.push({ key, first: i === stIndex }); }
+    counts.set(key, counts.get(key) + 1);
+  });
+  // Den ytre raden først, uansett plass i lista: den er rammen resten henger i.
+  parts.sort((a, b) => Number(b.first) - Number(a.first));
+  const legsTotal = list.reduce((n, st) => n + Math.max(0, Math.round(Number(st?.legs) || 0)), 0);
+  const text = parts.map((p) => (counts.get(p.key) > 1 ? `${counts.get(p.key)} × ${p.key}` : p.key)).join(' + ');
+  return `${text} (${legsTotal} legs)`;
+}
+
 /* ------------------------------------------------------------------ *
  * Tegning
  * ------------------------------------------------------------------ */
@@ -810,6 +954,10 @@ export function drawSection(state, opts = {}) {
       g += `<path d="${d}"/>`;
     });
     g += `</g>`;
+    // FLERE RADER (v6 §5): indre bøyler og bindere. Bare når oppsettet ikke er det
+    // enkle — ellers er `extra` null og figuren er tegn for tegn den gamle.
+    const extra = stirrupRowsGeometry(state);
+    if (extra) g += drawStirrupRows(extra, { px, py, s, u: o.u, color: c.stirrup });
     // Én liten etikett, ingen kotering (§5.3 — bevisst nedtonet). Plassert
     // MIDT i bøylen, både vannrett og loddrett: der er tverrsnittet nesten
     // alltid tomt. Den lå før rett over det nedre indre hjørnet — altså
@@ -822,17 +970,18 @@ export function drawSection(state, opts = {}) {
     // tegnlengden — SVG kan ikke måle tekst uten et DOM, og denne fila er
     // DOM-fri med vilje (§2.3 punkt 2).
     const labelFs = fsDim * 0.9;
+    const labelText = extra ? extra.label : stirrup.label;
     // SAMME tegnbreddeanslag som merkelappsonen bruker (`GLYPH_W`). Sto tallet
     // to steder, kunne det ene bli justert og det andre ikke, og da ville enten
     // masken bli for smal (bena skinner gjennom teksten) eller sonen for trang.
-    const labelW = stirrup.label.length * labelFs * GLYPH_W;
+    const labelW = labelText.length * labelFs * GLYPH_W;
     const labelX = (px(stirrup.y0) + px(stirrup.y1)) / 2;
     const labelY = (py(stirrup.z0) + py(stirrup.z1)) / 2;
     g += `<rect x="${r(labelX - labelW / 2)}" y="${r(labelY - labelFs * 0.95)}" ` +
          `width="${r(labelW)}" height="${r(labelFs * 1.35)}" fill="${c.concreteFill}" stroke="none"/>`;
     g += `<text x="${r(labelX)}" y="${r(labelY)}" text-anchor="middle" ` +
          `font-family="${FONT}" font-size="${r(labelFs)}" fill="${c.stirrup}">` +
-         `${esc(stirrup.label)}</text>`;
+         `${esc(labelText)}</text>`;
     parts.push(g);
   }
 
@@ -904,11 +1053,14 @@ export function drawSection(state, opts = {}) {
     // SAMME `LABEL_GAP` som `labelZone()` reserverte plass etter. Teksten skal
     // starte der marginregnestykket sa at den skulle starte.
     const xText = xEnd + LABEL_GAP * o.u;
-    for (const { layer, bars: pos } of drawn) {
+    // Én merkelapp per GRUPPE (`labelGroups`): et lag alene, eller en hel delt rad.
+    const barsOf = new Map(drawn.map((d) => [d.layer, d.bars]));
+    for (const group of labelGroups(state)) {
+      const pos = group.layers.flatMap((l) => barsOf.get(l) || []);
       if (!pos.length) continue;
       const z = pos.reduce((a, p) => a + (Number(p.z) || 0), 0) / pos.length;
       const yRight = Math.max(...pos.map((p) => Number(p.y) || 0));
-      const lines = layerLabelLines(layer);
+      const lines = group.lines;
       g += `<line x1="${r(px(yRight))}" y1="${r(py(z))}" x2="${r(xText - 1 * o.u)}" y2="${r(py(z))}" ` +
            `stroke="${c.dim}" stroke-width="${r(sw)}" stroke-dasharray="${r(1.2 * o.u)} ${r(1.2 * o.u)}"/>`;
       g += `<text x="${r(xText)}" y="${r(py(z) + fsLabel * 0.35)}" font-family="${FONT}" ` +
@@ -929,6 +1081,74 @@ export function drawSection(state, opts = {}) {
          `viewBox="0 0 ${r(paperW)} ${r(paperH)}" role="img" ` +
          `aria-label="Cross-section ${esc(fmt(b, 0))} x ${esc(fmt(h, 0))} mm">` +
          parts.join('') + `</svg>`;
+}
+
+/**
+ * Indre bøyler og bindere som SVG (inne i bøylegruppa, som arver strek og farge).
+ * Hvert element bærer `data-leg-y` med beinas MODELL-y (mm), så en test kan
+ * sammenlikne figuren med payloadens `leg_y` uten å gjette hvilken strek som er hva.
+ */
+function drawStirrupRows(extra, { px, py, s, u, color }) {
+  let out = '';
+  for (const row of extra.rows) {
+    const sw = Math.max(row.dia * s, 0.18 * u);
+    out += `<g data-role="stirrup-row" data-row="${esc(row.id)}" data-kind="${row.kind}" ` +
+      `stroke="${color}" stroke-width="${r(sw)}" fill="none">`;
+    if (row.kind === 'inner') {
+      for (const b of row.boxes) {
+        const rx = b.radius * s;
+        out += `<rect data-leg-y="${r(b.ya)} ${r(b.yb)}" x="${r(px(b.y0))}" y="${r(py(b.z1))}" ` +
+          `width="${r((b.y1 - b.y0) * s)}" height="${r((b.z1 - b.z0) * s)}" rx="${r(rx)}" ry="${r(rx)}"/>`;
+      }
+      for (const y of row.loose) {
+        const x = r(px(y));
+        out += `<path data-leg-y="${r(y)}" d="M ${x} ${r(py(row.z1))} L ${x} ${r(py(row.z0))}"/>`;
+      }
+    } else {
+      for (const l of row.links) {
+        out += `<path data-leg-y="${r(l.y)}" d="${linkPath(l, row, { px, py, s })}"/>`;
+      }
+    }
+    out += `</g>`;
+  }
+  return out;
+}
+
+/**
+ * Én binder: loddrett strek med krok i hver ende. Går den rundt et jern, står streken
+ * en bøyeradius til høyre for jernet og kroken er en halvsirkel rundt det, med en kort
+ * hale (135°-kroken). Uten jern å gripe: en kort skrå hale, så det fortsatt ser ut som
+ * en binder og ikke som et løst jern.
+ */
+function linkPath(l, row, { px, py, s }) {
+  const tail = Math.max(4 * row.dia, 1) * s;
+  const parts = [];
+  const top = l.top;
+  const bot = l.bottom;
+  const xLine = (rad) => px(l.y) + rad * s;
+  const xL = r(xLine(top ? top.radius : bot ? bot.radius : 0));
+  if (top) {
+    const rp = top.radius * s;
+    const zc = py(top.z);
+    // Halen peker ned-til-venstre fra jernets venstre side; buen går over jernet.
+    parts.push(`M ${r(px(l.y) - rp + tail * 0.6)} ${r(zc + tail * 0.6)} L ${r(px(l.y) - rp)} ${r(zc)}`);
+    parts.push(`A ${r(rp)} ${r(rp)} 0 0 1 ${r(px(l.y) + rp)} ${r(zc)}`);
+    parts.push(`L ${xL} ${r(bot ? py(bot.z) : py(row.z0))}`);
+  } else {
+    const yTop = py(row.z1);
+    parts.push(`M ${r(Number(xL) - tail * 0.6)} ${r(yTop + tail * 0.6)} L ${xL} ${r(yTop)}`);
+    parts.push(`L ${xL} ${r(bot ? py(bot.z) : py(row.z0))}`);
+  }
+  if (bot) {
+    const rp = bot.radius * s;
+    const zc = py(bot.z);
+    parts.push(`A ${r(rp)} ${r(rp)} 0 0 1 ${r(px(l.y) - rp)} ${r(zc)}`);
+    parts.push(`L ${r(px(l.y) - rp + tail * 0.6)} ${r(zc - tail * 0.6)}`);
+  } else {
+    const yBot = py(row.z0);
+    parts.push(`L ${r(Number(xL) - tail * 0.6)} ${r(yBot - tail * 0.6)}`);
+  }
+  return parts.join(' ');
 }
 
 /**
