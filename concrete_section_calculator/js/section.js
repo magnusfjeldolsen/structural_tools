@@ -39,6 +39,7 @@ import {
   layerDepth,
   layersOnEdge,
   layerSpan,
+  legGap,
   minClearBetween,
   minClearDistance,
   outerStirrupIndex,
@@ -435,6 +436,72 @@ export function stirrupStActual(rows = [], slMax) {
   let gap = 0;
   for (let k = 0; k + 1 < ys.length; k++) gap = Math.max(gap, ys[k + 1] - ys[k]);
   return { st_actual: gap, reason: null };
+}
+
+/**
+ * To advarsler om bøylebeina (sluttrunden):
+ *
+ * - `stirrup_legs_too_close`: to bein (automatiske eller manuelle `leg_y`) står
+ *   nærmere enn `legGap` = (Ø_a+Ø_b)/2 + minste fri avstand (EC2 8.2(2)). MÅLT før:
+ *   169 av 3000 tilfeldige bjelker hadde to bein < 8 mm fra hverandre uten melding.
+ *   Plasseringen unngår det nå når det går; gjør det ikke det, er det for mange bein
+ *   for bredden, og det skal stå.
+ * - `stirrup_leg_without_bar`: et bein i en indre bøyle eller binder uten et
+ *   lengdejern innenfor (Ø_jern+Ø_bein)/2 + 5 mm. EC2 9.2.2(3): bøyler og bindere skal
+ *   forankres rundt lengdejern — et bein i tom betong omfar ingenting. De ekstra beina
+ *   i en ytre rad med flere enn to bein er ikke med: de har aldri vært snappet til jern
+ *   (gamle tilstander), og meldingen ville vært ny for dem.
+ *
+ * ADVARSEL, ikke feil: V_Rd,s regnes fortsatt riktig av A_sw/s; det er detaljeringen
+ * som er gal.
+ */
+function stirrupLegIssues(state) {
+  const out = [];
+  const rows = (state.shear || {}).stirrups || [];
+  const g = barGeometry(state);
+  const legs = stirrupLegPositions(state, g).filter((l) => Number.isFinite(l.y) && Number.isFinite(l.dia));
+  const idx = (l) => l.row_index;
+  const sorted = legs.slice().sort((a, b) => a.y - b.y);
+  let worst = null;
+  let failing = 0;
+  for (let k = 0; k + 1 < sorted.length; k++) {
+    const a = sorted[k];
+    const c = sorted[k + 1];
+    const need = legGap(a.dia, c.dia, state.spacing);
+    const have = c.y - a.y;
+    if (have < need - 1e-6) {
+      failing += 1;
+      if (!worst || need - have > worst.need - worst.have) worst = { a, c, need, have };
+    }
+  }
+  if (worst) {
+    const name = (l) => `bein i ${l.row_id} (Ø${l.dia}) i y = ${l.y.toFixed(1)}`;
+    out.push(issue('stirrup_legs_too_close', 'warning',
+      `Bøylebein for nære: ${name(worst.a)} og ${name(worst.c)} har senteravstand `
+        + `${worst.have.toFixed(1)} mm, minst ${worst.need.toFixed(1)} mm `
+        + '((Ø_a+Ø_b)/2 + fri avstand etter EC2 8.2(2)).'
+        + (failing > 1 ? ` ${failing} nabopar er for nære.` : '')
+        + ' Bruk færre bein eller bredere snitt.',
+      `shear.stirrups.${idx(worst.c)}.legs`));
+  }
+  const opts = barPlacementOpts(state);
+  const bars = (state.layers || []).flatMap((l) => barPositions(l, g, opts) || [])
+    .filter((p) => Number.isFinite(p.y) && Number.isFinite(p.dia));
+  if (bars.length) {
+    const lonely = legs.filter((l) => l.kind !== 'outer'
+      && !bars.some((p) => Math.abs(p.y - l.y) <= (p.dia + l.dia) / 2 + 5 + 1e-9));
+    if (lonely.length) {
+      const first = lonely[0];
+      const st = rows[first.row_index] || {};
+      out.push(issue('stirrup_leg_without_bar', 'warning',
+        `Bøyle ${st.id || first.row_index + 1} (${first.kind}): beinet i y = ${first.y.toFixed(1)} mm `
+          + `har ikke noe lengdejern innenfor (Ø_jern+Ø_bein)/2 + 5 mm`
+          + (lonely.length > 1 ? ` (${lonely.length} bein uten jern)` : '')
+          + '. EC2 9.2.2(3): bøyler og bindere skal omfare lengdejern — bruk færre bein eller flere jern.',
+        `shear.stirrups.${first.row_index}.legs`));
+    }
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1053,6 +1120,11 @@ export function validate(state = {}) {
           'shear.stirrups'));
       }
     }
+
+    // BEINA MOT HVERANDRE OG MOT JERNENE (sluttrunden). Samme bein som figuren tegner
+    // og payloaden sender (`stirrupLegPositions`). Ikke for et fritt tverrsnitt: der
+    // fordeles beina over det omskrevne rektangelet og har ingen fysisk plassering.
+    if (!custom && b > 0) out.push(...stirrupLegIssues(state));
 
     const fywks = stirrups.map((st) => num(st.fywk));
     const mixedFywk = new Set(fywks).size > 1;

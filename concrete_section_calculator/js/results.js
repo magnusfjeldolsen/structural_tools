@@ -382,6 +382,11 @@ export const VALIDATION_CODES = Object.freeze([
   // `stirrup_row_spacing_ignored` (forhåndsvarsel om en rad som faller ut på s_l,max)
   // er ventet fra modellsida; teksten ligger klar så den aldri vises som «Unspecified».
   'stirrup_row_spacing_ignored',
+  // Bøylebein for nære hverandre / uten jern å omfare (sluttrunden).
+  'stirrup_legs_too_close',
+  'stirrup_leg_without_bar',
+  // Et `Ø c/c`-lag (per meter) i en bjelke (sluttrunden).
+  'spacing_layer_in_beam',
   // Delt jernrad (`row_with`) og plassering i raden.
   'row_with_dangling',
   'row_with_cycle',
@@ -745,6 +750,17 @@ export const CODE_MESSAGES = Object.freeze({
     'A stirrup row has a spacing above s_l,max = 0.75·d (EC2 9.2.2(6)). A compression strut can ' +
     'pass between its stirrups, so the row will NOT be counted in V_Rd,s while another row ' +
     'meets the limit. Reduce its spacing to make it count.',
+  stirrup_legs_too_close:
+    'Two stirrup legs are closer than half the sum of their diameters plus the EC2 8.2(2) minimum ' +
+    'clear distance. ' +
+    'There are more legs than the width can take: use fewer legs, or a wider section.',
+  stirrup_leg_without_bar:
+    'A leg of an inner stirrup or link has no longitudinal bar to wrap. Links and stirrups must ' +
+    'be anchored around longitudinal bars (EC2 9.2.2(3)). Use fewer legs, or more bars.',
+  spacing_layer_in_beam:
+    'A reinforcement layer in this beam is given as bars per metre (diameter c/c, a slab layer). Its ' +
+    'area is counted per metre of width, whatever the beam width is. Convert it to a number of ' +
+    'bars in the layer editor.',
   row_with_dangling:
     'A layer is set to share a row with a layer that does not exist. It is calculated as a ' +
     'row of its own. Pick the row again in the layer editor.',
