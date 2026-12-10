@@ -332,6 +332,12 @@ export const ENGINE_CODES = Object.freeze([
   'prestress_long_term_not_available',
   'prestress_stress_beyond_linear',
   'prestress_shear_not_included',
+  // Jerngrupper og flere bøylerader (v6, sak #102). Bare i «radmodus» (mer enn én
+  // bøylerad, eller en rad med `kind`/`leg_y`) — gamle payloader gir dem aldri.
+  // `asw_min_not_met` står over; i radmodus betyr den «under minimum», ikke «ingen».
+  'stirrup_row_ignored_spacing',
+  'stirrup_spacing_exceeded',
+  'stirrup_transverse_spacing_exceeded',
 ]);
 
 /** Kodene `section.js` sin `validate()` kan produsere. Samme tabell, ett oppslag. */
@@ -355,8 +361,25 @@ export const VALIDATION_CODES = Object.freeze([
   'stirrup_legs_spacing_exceeds_max',
   'invalid_strut_angle',
   'stirrup_alpha_unsupported',
-  'stirrup_mixed_fywk',
-  'stirrup_multiple_rows_unsupported',
+  // v6 (sak #102): sperrene `stirrup_mixed_fywk` og `stirrup_multiple_rows_unsupported`
+  // er borte fra `section.js` — motoren summerer radene med egen f_ywd. Tekstene er
+  // fjernet med dem; en kode ingen sender skal ikke stå som om noen gjorde det.
+  'stirrup_no_outer',
+  'stirrup_multiple_outer',
+  'stirrup_kind_invalid',
+  'stirrup_legs_invalid',
+  'stirrup_leg_y_invalid',
+  // `stirrup_row_spacing_ignored` (forhåndsvarsel om en rad som faller ut på s_l,max)
+  // er ventet fra modellsida; teksten ligger klar så den aldri vises som «Unspecified».
+  'stirrup_row_spacing_ignored',
+  // Delt jernrad (`row_with`) og plassering i raden.
+  'row_with_dangling',
+  'row_with_cycle',
+  'row_with_other_edge',
+  'row_with_prestress',
+  'row_with_mode_mismatch',
+  'row_bars_too_close',
+  'row_bars_outside_stirrup',
   // Fritt tverrsnitt (sak #83) — `polygon.js:polygonIssues` og lagkontrollene i `validate`.
   'polygon_missing',
   'polygon_outer_invalid',
@@ -673,10 +696,14 @@ export const CODE_MESSAGES = Object.freeze({
     'Stirrup spacing must be greater than zero. A row with s = 0 is not a row of ' +
     'stirrups: the engine skips it, so the section would be analysed as if it had no ' +
     'shear reinforcement at all.',
+  // Én kode, to tilfeller: en bjelke UTEN bøyler (den gamle veien), og i radmodus
+  // (v6) bøyler UNDER minimum, kontrollert kraftekvivalent. Teksten må dekke begge,
+  // for `describeWarning` kaster motorens egen melding for en kjent kode.
   asw_min_not_met:
-    'A beam with a shear force has no shear reinforcement at all. EC2 9.2.2(5) requires ' +
-    'at least the minimum ratio rho_w,min in beams — the exemption in 6.2.1(4) covers ' +
-    'slabs and members of minor importance, not beams.',
+    'The shear reinforcement of this beam is below the EC2 9.2.2(5) minimum rho_w,min — or ' +
+    'there is none at all. The exemption in 6.2.1(4) covers slabs and members of minor ' +
+    'importance, not beams. With several stirrup rows the check is Σ A_sw/s·f_ywk ≥ ' +
+    '0.08·√f_ck·b_w, counting only rows counted in V_Rd,s; the technical detail gives the numbers.',
   asw_below_minimum:
     'The shear reinforcement ratio A_sw/s is below the EC2 9.2.2(5) minimum ' +
     'ρ_w,min·b_w. This applies only where stirrups are present at all — a section ' +
@@ -689,12 +716,59 @@ export const CODE_MESSAGES = Object.freeze({
     'The strut angle must be between 21.8° and 45° (EC2 6.2.3(2)).',
   stirrup_alpha_unsupported:
     'Only vertical stirrups (α = 90°) are supported by this module.',
-  stirrup_multiple_rows_unsupported:
-    'Only one stirrup row is supported in this version. The engine would add the rows '
-    + 'together as parallel stirrup sets, while the drawing and the cover only show the first.',
-  stirrup_mixed_fywk:
-    'All stirrup rows must share the same f_ywk: the shear capacity is computed from ' +
-    'a single yield strength for the whole section.',
+  /* --- flere bøylerader (v6, sak #102) --- */
+  stirrup_no_outer:
+    'No stirrup row is set as the outer stirrup. Exactly one row must be "Outer" — the ' +
+    'closed stirrup along the perimeter that the bars bear against and that sets the side cover.',
+  stirrup_multiple_outer:
+    'More than one stirrup row is set as the outer stirrup. Only one row can run along the ' +
+    'perimeter; set the others to "Inner" or "Link".',
+  stirrup_kind_invalid:
+    'A stirrup row has an unknown type. The type must be Outer, Inner or Link.',
+  stirrup_legs_invalid:
+    'A stirrup row has a number of legs its type cannot have: an outer stirrup needs at least ' +
+    '2, a closed inner stirrup an even number of at least 2, a link at least 1.',
+  stirrup_leg_y_invalid:
+    'The manual leg positions of a stirrup row cannot be used: they must be numbers inside the ' +
+    'outer stirrup, one per leg.',
+  stirrup_row_spacing_ignored:
+    'A stirrup row has a spacing above s_l,max = 0.75·d (EC2 9.2.2(6)). A compression strut can ' +
+    'pass between its stirrups, so the row will NOT be counted in V_Rd,s while another row ' +
+    'meets the limit. Reduce its spacing to make it count.',
+  row_with_dangling:
+    'A layer is set to share a row with a layer that does not exist. It is calculated as a ' +
+    'row of its own. Pick the row again in the layer editor.',
+  row_with_cycle:
+    'Layers are set to share a row with each other in a loop (or a layer with itself), so no ' +
+    'row can be formed. The layers concerned are calculated as rows of their own.',
+  row_with_other_edge:
+    'A layer is set to share a row with a layer on the opposite edge. Only layers measured ' +
+    'from the same edge can share a row; the layer is calculated as a row of its own.',
+  row_with_prestress:
+    'A prestressed layer cannot share a row with other layers in this version. It is ' +
+    'calculated as a row of its own.',
+  row_with_mode_mismatch:
+    'A layer given as a number of bars and a layer given as a spacing c/c cannot share a row. ' +
+    'The layer is calculated as a row of its own.',
+  row_bars_too_close:
+    'Two neighbouring bars in a shared row are closer than the EC2 8.2(2) minimum clear ' +
+    'distance. The larger of the two diameters sets the requirement. Use fewer bars, a ' +
+    'larger c/c, or move a group with the offset.',
+  row_bars_outside_stirrup:
+    'An outer bar of a row lies outside the inside face of the outer stirrup. Reduce the c/c ' +
+    'or the offset of the group, or the number of bars.',
+  stirrup_row_ignored_spacing:
+    'A stirrup row has a spacing above s_l,max = 0.75·d (EC2 9.2.2(6)). A compression strut can ' +
+    'pass between its stirrups, so the row is NOT counted in V_Rd,s. The technical detail names ' +
+    'the row; reduce its spacing to make it count.',
+  stirrup_spacing_exceeded:
+    'No stirrup row meets the maximum longitudinal spacing s_l,max = 0.75·d (EC2 9.2.2(6)). All ' +
+    'rows are counted in V_Rd,s so the capacity can be compared, but the detailing is not ' +
+    'acceptable.',
+  stirrup_transverse_spacing_exceeded:
+    'The largest transverse distance between neighbouring stirrup legs exceeds s_t,max = ' +
+    'min(0.75·d, 600 mm) (EC2 9.2.2(8)). Add inner stirrups or links. Rows with a larger c/c ' +
+    'than the densest row are not in every series of links and do not close the gap.',
 
   /* --- kjøretid og dokument --- */
   runtime_load_failed:
@@ -908,6 +982,9 @@ export const CHECK_ORDER = Object.freeze([
   'shear_ok',
   'asw_min_ok',
   'stirrup_spacing_ok',
+  // v6 (sak #102): s_t,max fra de faktiske beinposisjonene. Bare i radmodus, og
+  // derfor valgfri (se `OPTIONAL_CHECKS`) — et gammelt svar skal ikke få en ny «–»-rad.
+  'stirrup_transverse_spacing_ok',
   // Fritt tverrsnitt med bruksgrenserader (sak #83): motoren svarer `sls_ok: null` —
   // bruksgrensen er ikke tilgjengelig — og raden SKAL synes, ellers ser «Overall
   // assessment: –» uforklart ut. Se `OPTIONAL_CHECKS`.
@@ -921,7 +998,7 @@ export const CHECK_ORDER = Object.freeze([
  * `sls_ok` finnes bare for et fritt tverrsnitt med bruksgrenserader, og en «–»-rad på
  * hvert eneste rektangel ville vært en påstand om noe ingen spurte om.
  */
-export const OPTIONAL_CHECKS = Object.freeze(['sls_ok']);
+export const OPTIONAL_CHECKS = Object.freeze(['sls_ok', 'stirrup_transverse_spacing_ok']);
 
 export const CHECK_LABELS = Object.freeze({
   geometry_ok: 'Geometry and reinforcement placement',
@@ -936,6 +1013,7 @@ export const CHECK_LABELS = Object.freeze({
   shear_ok: 'Shear capacity V_Ed ≤ V_Rd, all combinations (EC2 6.2)',
   asw_min_ok: 'Minimum shear reinforcement A_sw/s ≥ A_sw/s,min (EC2 9.2.2(5))',
   stirrup_spacing_ok: 'Stirrup spacing s ≤ s_l,max (EC2 9.2.2(6))',
+  stirrup_transverse_spacing_ok: 'Transverse leg spacing s_t ≤ s_t,max (EC2 9.2.2(8))',
   sls_ok: 'Serviceability (EC2 7.2/7.3) — not available for a custom section',
   all_ok: 'Overall assessment',
 });
@@ -1343,6 +1421,109 @@ export const SHEAR_GOVERNING_MODE_LABELS = Object.freeze({
 
 export function shearGoverningModeLabel(mode) {
   return SHEAR_GOVERNING_MODE_LABELS[mode] || (mode ? `Unknown mode ("${mode}")` : DASH);
+}
+
+/* ------------------------------------------------------------------ *
+ * Flere bøylerader (v6, sak #102)
+ *
+ * Motoren sender `shear.rows` BARE i radmodus (mer enn én bøylerad, eller en rad
+ * med `kind`/`leg_y`). Alt under spør derfor først `shearRowsMode`, og et gammelt
+ * svar går den gamle veien uten en eneste ny linje — skjermen og papiret for et
+ * enkelt snitt skal se ut akkurat som før.
+ * ------------------------------------------------------------------ */
+
+/** Har skjærsvaret rad-for-rad-tall? */
+export function shearRowsMode(sh) {
+  return Array.isArray(sh?.rows);
+}
+
+/** Bøyletypene, engelsk. Ett sted, så skjema, figur, panel og rapport bruker samme ord. */
+export const STIRRUP_KIND_LABELS = Object.freeze({
+  outer: 'Outer',
+  inner: 'Inner',
+  link: 'Link',
+});
+
+export function stirrupKindLabel(kind) {
+  return STIRRUP_KIND_LABELS[kind] || (kind ? String(kind) : DASH);
+}
+
+/**
+ * Én linje per bøylerad: radens bidrag til V_Rd,s og om den telles.
+ *
+ * Ø og antall bein kommer fra TILSTANDEN (`stirrups`, slått opp på id) — motoren
+ * sender dem ikke tilbake, og raden er ellers uleselig for den som skal kontrollere
+ * A_sw/s for hånd. Mangler raden i tilstanden (resultatet er eldre enn skjemaet),
+ * står det tankestrek, ikke et gjettet tall.
+ *
+ * `status`: `'counted'`, `'not_counted'` (s > s_l,max mens en annen rad holder —
+ * raden er holdt utenfor) eller `'counted_over_sl'` (ingen rad holder s_l,max, alle
+ * telles og kontrollen feiler).
+ */
+export function shearRowLines(sh, stirrups = []) {
+  if (!shearRowsMode(sh)) return [];
+  const byId = new Map((stirrups || []).map((st) => [st && st.id, st]));
+  return sh.rows.map((row) => {
+    const st = byId.get(row.id) || null;
+    const counted = row.counted === true;
+    const status = !counted ? 'not_counted' : row.sl_ok === false ? 'counted_over_sl' : 'counted';
+    return {
+      id: String(row.id ?? ''),
+      kind: row.kind || null,
+      kindLabel: stirrupKindLabel(row.kind),
+      dia: toNum(st?.dia),
+      legs: toNum(st?.legs),
+      spacing: toNum(row.spacing),
+      fywk: toNum(st?.fywk),
+      fywd: toNum(row.fywd),
+      asw_s: toNum(row.asw_s),
+      V_Rd_s: toNum(row.V_Rd_s),
+      counted,
+      sl_ok: row.sl_ok === true,
+      status,
+      statusText: status === 'not_counted'
+        ? 'not counted (s > s_l,max)'
+        : status === 'counted_over_sl' ? 'counted, s > s_l,max' : 'counted',
+    };
+  });
+}
+
+/** Har radene ULIK f_ywd? Da er minimumskontrollen kraftekvivalent og skal vises slik. */
+export function shearMixedFywk(sh) {
+  if (!shearRowsMode(sh)) return false;
+  const vals = sh.rows.map((r) => toNum(r.fywd)).filter((v) => v !== null);
+  return vals.some((v) => Math.abs(v - vals[0]) > 1e-9);
+}
+
+/**
+ * Detaljeringskontrollene radmodus legger til, som `{key, label, left, right, unit, ok}`:
+ *
+ *  - `st`: største tverravstand mellom nabobein mot `s_t,max` (EC2 9.2.2(8)).
+ *  - `asw_force`: minimumsarmeringen i kraftform, `Σ A_sw/s·f_ywk ≥ 0,08·√f_ck·b_w`
+ *    [N/mm] — BARE når f_ywk er blandet. Med én stålkvalitet er den den samme
+ *    kontrollen som `A_sw/s ≥ A_sw/s,min`, og to linjer for én påstand er én for mye.
+ *
+ * `ok` er `null` når et av tallene mangler — ubesvart, ikke bestått.
+ */
+export function shearDetailingRows(sh) {
+  if (!shearRowsMode(sh)) return [];
+  const cmp = (a, b, le) => (a === null || b === null ? null : le ? a <= b + 1e-9 : a >= b - 1e-9);
+  const out = [];
+  const st = toNum(sh.st_actual);
+  const stMax = toNum(sh.st_max);
+  out.push({
+    key: 'st', label: 's_t, largest leg spacing ≤ s_t,max', left: st, right: stMax, unit: 'mm',
+    decimals: 0, ok: cmp(st, stMax, true),
+  });
+  if (shearMixedFywk(sh)) {
+    const f = toNum(sh.asw_s_fywk);
+    const fMin = toNum(sh.asw_s_fywk_min);
+    out.push({
+      key: 'asw_force', label: 'Σ A_sw/s·f_ywk ≥ 0.08·√f_ck·b_w (mixed f_ywk)', left: f, right: fMin,
+      unit: 'N/mm', decimals: 1, ok: cmp(f, fMin, false),
+    });
+  }
+  return out;
 }
 
 /**

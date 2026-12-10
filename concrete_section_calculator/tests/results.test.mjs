@@ -255,7 +255,9 @@ test('de nye kodene fra endringsrunde 4 er med, i riktig liste (§4.4, §4.5, §
   assert.ok(VALIDATION_CODES.includes('stirrup_legs_spacing_exceeds_max'));
   assert.ok(VALIDATION_CODES.includes('invalid_strut_angle'));
   assert.ok(VALIDATION_CODES.includes('stirrup_alpha_unsupported'));
-  assert.ok(VALIDATION_CODES.includes('stirrup_mixed_fywk'));
+  // v6 (sak #102): `stirrup_mixed_fywk` er fjernet — motoren regner hver rad med sin
+  // egen f_ywd, og ingenting sender koden lenger.
+  assert.ok(!VALIDATION_CODES.includes('stirrup_mixed_fywk'));
   assert.ok(RUNTIME_CODES.includes('analysis_forced_to_nm_domain'));
   // Ingen av dem skal lekke som «Unspecified message» — det er nettopp feilen
   // testen finnes for.
@@ -263,7 +265,7 @@ test('de nye kodene fra endringsrunde 4 er med, i riktig liste (§4.4, §4.5, §
     'shear_asl_ambiguous', 'shear_not_evaluated', 'stirrup_spacing_exceeds_max',
     'stirrup_spacing_not_positive',
     'asw_below_minimum', 'stirrup_legs_spacing_exceeds_max', 'invalid_strut_angle',
-    'stirrup_alpha_unsupported', 'stirrup_mixed_fywk', 'analysis_forced_to_nm_domain',
+    'stirrup_alpha_unsupported', 'analysis_forced_to_nm_domain',
   ]) {
     assert.ok(!messageForCode(code).includes('Unspecified message'), `«${code}» mangler tekst`);
   }
