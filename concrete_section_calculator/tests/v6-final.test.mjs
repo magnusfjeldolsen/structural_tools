@@ -306,3 +306,32 @@ test('10: «+ 20Ø20 b» sier at 20 jern ikke får plass, ikke at en gruppe koll
   assert.match(txt, /20 bars do not fit: (clear distance|the bars overlap by) [\d.]+ mm &lt; 21\.0 mm/);
   assert.ok(!/collides/.test(txt), txt);
 });
+
+/* ------------------------------------------------------------------ *
+ * 8. f_ywk
+ * ------------------------------------------------------------------ */
+
+test('8: f_ywk > 600 er en blokkerende FEIL med tallet; < 400 en advarsel med tallet', () => {
+  const s = createStore();
+  s.updateCombo('C1', { M_Ed: -100, V_Ed: 100 });
+  s.updateStirrup('S1', { fywk: 5000 });
+  const hi = validate(s.getState()).find((m) => m.code === 'stirrup_fywk_too_high');
+  assert.ok(hi);
+  assert.equal(hi.severity, 'error');
+  assert.match(hi.message, /5000 MPa/);
+  assert.equal(validationDetail(hi, s.getState()), 'f_ywk = 5000 MPa > 600 MPa');
+  s.updateStirrup('S1', { fywk: 355 });
+  const lo = validate(s.getState()).find((m) => m.code === 'stirrup_fywk_out_of_range');
+  assert.equal(lo.severity, 'warning');
+  assert.equal(validationDetail(lo, s.getState()), 'f_ywk = 355 MPa < 400 MPa');
+  s.updateStirrup('S1', { fywk: 600 });
+  assert.ok(!validate(s.getState()).some((m) => /fywk/.test(m.code)));
+});
+
+test('8: en ny bøylerad arver ikke en f_ywk utenfor 400–600', () => {
+  const s = createStore();
+  s.patch('steel', { fyk: 700 });
+  assert.equal(s.addStirrup({ kind: 'link', legs: 1 }).fywk, 500);
+  const src = readFileSync(here('../js/ui.js'), 'utf8');
+  assert.match(src, /const fywk = f >= 400 && f <= 600 \? \{ fywk: f \} : \{\};/);
+});

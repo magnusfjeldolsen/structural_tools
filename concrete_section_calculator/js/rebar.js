@@ -1598,7 +1598,9 @@ export function createStirrup(state = {}, patch = {}) {
     dia: DEFAULT_STIRRUP_DIA,
     spacing: DEFAULT_STIRRUP_SPACING,
     legs: 2,
-    fywk: fyk > 0 ? fyk : 500,
+    // Bare innenfor 400–600 MPa (EC2 3.2.2(3)); ellers 500 — en ny rad skal ikke arve
+    // en verdi `validate()` avviser (sluttrunden).
+    fywk: fyk >= 400 && fyk <= 600 ? fyk : 500,
     alpha: 90,
     ...patch,
   };

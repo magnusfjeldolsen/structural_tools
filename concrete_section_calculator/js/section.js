@@ -1087,9 +1087,17 @@ export function validate(state = {}) {
         );
       }
       // f_ywk UTENFOR 400–600 MPa (EC2 3.2.2(3)): reglene i EC2 gjelder armering med
-      // f_yk i dette området. ADVARSEL, ikke sperre — motoren regner med tallet.
+      // f_yk i dette området.
+      // - Over 600: FEIL (sluttrunden). Det er den usikre retningen — V_Rd,s vokser
+      //   lineært med f_ywd. MÅLT før: f_ywk = 5000 ga V_Rd,s = 3869 kN med en advarsel.
+      // - Under 400: ADVARSEL som før — motoren regner med tallet, og det er på sikker side.
       const fywk = num(st.fywk);
-      if (Number.isFinite(fywk) && (fywk < 400 || fywk > 600)) {
+      if (Number.isFinite(fywk) && fywk > 600) {
+        out.push(issue('stirrup_fywk_too_high', 'error',
+          `Bøyle ${st.id || i + 1}: f_ywk = ${st.fywk} MPa er over 600 MPa, øvre grense for `
+            + 'armering EC2 3.2.2(3) gjelder for. V_Rd,s ville vært regnet på usikker side.',
+          `shear.stirrups.${i}.fywk`));
+      } else if (Number.isFinite(fywk) && fywk < 400) {
         out.push(issue('stirrup_fywk_out_of_range', 'warning',
           `Bøyle ${st.id || i + 1}: f_ywk = ${st.fywk} MPa ligger utenfor 400–600 MPa, `
             + 'området EC2 3.2.2(3) gjelder for.',

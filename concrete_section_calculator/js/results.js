@@ -379,6 +379,8 @@ export const VALIDATION_CODES = Object.freeze([
   'stirrup_leg_y_invalid',
   // f_ywk utenfor 400–600 MPa (EC2 3.2.2(3)) — advarsel, raden regnes likevel.
   'stirrup_fywk_out_of_range',
+  // f_ywk over 600 MPa — FEIL (sluttrunden): usikker side.
+  'stirrup_fywk_too_high',
   // `stirrup_row_spacing_ignored` (forhåndsvarsel om en rad som faller ut på s_l,max)
   // er ventet fra modellsida; teksten ligger klar så den aldri vises som «Unspecified».
   'stirrup_row_spacing_ignored',
@@ -812,8 +814,12 @@ export const CODE_MESSAGES = Object.freeze({
     'No stirrup row is a closed outer stirrup. Its legs mark the web faces, so the transverse ' +
     'leg spacing s_t (EC2 9.2.2(8)) cannot be checked.',
   stirrup_fywk_out_of_range:
-    'A stirrup row has f_ywk outside 400–600 MPa, the range EC2 3.2.2(3) covers. The row is ' +
-    'still counted with the value given; check that it is the steel you mean.',
+    'A stirrup row has f_ywk below 400 MPa, outside the range 400–600 MPa that EC2 3.2.2(3) covers. ' +
+    'The row is still counted with the value given (on the safe side); check that it is the steel you mean.',
+  stirrup_fywk_too_high:
+    'A stirrup row has f_ywk above 600 MPa, the upper end of the range EC2 3.2.2(3) covers. V_Rd,s ' +
+    'grows with f_ywd, so the shear resistance would be on the unsafe side. Nothing is calculated ' +
+    'until the value is corrected.',
   stirrup_link_share_low:
     'Closed stirrups (outer and inner rows) carry less than β3·V_Ed (EC2 9.2.2(4), β3 = 0.5 ' +
     'recommended). At least this share of the shear reinforcement must be links enclosing the ' +
