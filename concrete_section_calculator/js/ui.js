@@ -71,9 +71,11 @@ import { BAR_DIAMETERS, CEMENT_CLASSES, CONCRETE_GRADES, CONCRETE_LAWS, EXPOSURE
 import { prestressMoments } from './payload.js';
 import { bindNumericInput, evaluate } from './numeric-input.js';
 import { aswPerSpacing, hasSlsCombo, layerArea, layerBarCount, layerDepth, recomputeAutoDc,
-  stackedDc, suggestedDc, totalArea, totalAswPerSpacing } from './rebar.js';
-import { activeComboTheta, allowedAnalyses, axialForcesPresent, derived, minShearChord, sectionHeight, sectionPolygon, sectionWidth,
-  thetaFor, validate } from './section.js';
+  stackedDc, suggestedDc, totalArea, totalAswPerSpacing,
+  barPlacementOpts, barPositions, layerRows, layerSpan, minClearBetween, resolveRows, rowLinkProblem, sharedRowId,
+  stirrupCoverDia, stirrupKind, STIRRUP_KINDS, barsFitAtSpacing, spacingLayerToBars, legsForKind } from './rebar.js';
+import { activeComboTheta, allowedAnalyses, axialForcesPresent, barGeometry, derived, minShearChord, sectionHeight, sectionPolygon, sectionWidth,
+  singleRowStCheck, thetaFor, validate } from './section.js';
 import { parseSectionDocument, polygonProps, rectanglePolygon, toSectionDocument } from './polygon.js';
 import { drawSection } from './section-draw.js';
 import { createCadOverlay } from './cad-overlay.js';
@@ -81,7 +83,7 @@ import { momentCurvatureSvg, nmDomainSvg, radialUtilisation } from './charts.js'
 import { attachChartTips } from './chart-tips.js';
 import { attachHints } from './hints.js';
 import { isCancellable, phaseLabel, TOTAL_DOWNLOAD_BYTES } from './solver-client.js';
-import { RUN_ALL, defaultState } from './store.js';
+import { RUN_ALL, createStore, defaultState } from './store.js';
 import { fromDocument, toDocument } from './serialize.js';
 import { toLink } from './share-link.js';
 import {
@@ -98,6 +100,8 @@ import {
   withResultView,
   RESULT_VIEW_ENVELOPE,
   prestressStageRows, prestressLossRows,
+  shearRowsMode, shearRowLines, shearDetailingRows, stirrupKindLabel, SHEAR_ROW_COLUMNS, shearRowCells,
+  shearMixedFywk, crackSpacingNote, checksWithSingleRowSt, resultStMax, linkShareCheckLabels,
 } from './results.js';
 
 /* ================================================================== *
@@ -280,6 +284,80 @@ const RUN_ALL_LABEL = 'Run all';
  * parallelle objekter er to lister som kan komme i utakt når en femte analyse
  * dukker opp.
  */
+/** Bøyletypene i nedtrekkslista (v6 §5) — lengre enn `stirrupKindLabel`, fordi lista er
+ *  der brukeren VELGER og trenger å vite hva valget betyr. */
+const STIRRUP_KIND_OPTION = Object.freeze({
+  outer: 'Outer — closed stirrup along the perimeter',
+  inner: 'Inner — closed stirrup(s) inside',
+  link: 'Link — single legs / S-hooks',
+});
+
+/** Hjelpeteksten under en bøylerad, per type (v6 §5): hva «legs» teller. */
+export const STIRRUP_LEGS_HELP = Object.freeze({
+  inner: '2 legs per closed stirrup — 4 legs = two stirrups',
+  link: '1 leg per link',
+});
+
+/**
+ * Kvitteringen etter «Calculate as wide beam», fra storens svar: hvert lag (antall
+ * jern, arealendring, c/c beholdt eller automatisk og hvorfor) og bøylen som ble lagt
+ * til. Avrundingen til hele jern endrer arealet — det skal stå, ikke skje i det stille.
+ */
+export function wideBeamSummary(res = {}) {
+  if (!res.converted) return '';
+  const why = { shared_row: 'shared row → auto-interleaved', does_not_fit: 'c/c does not fit inside the stirrup → auto spacing' };
+  const parts = (res.layers || []).map((l) => {
+    const pct = l.area_before > 0 ? ((l.area_after - l.area_before) / l.area_before) * 100 : 0;
+    const area = Math.abs(pct) < 0.05 ? 'same area' : `A_s ${pct > 0 ? '+' : '−'}${fmtNumber(Math.abs(pct), 0)} %`;
+    const place = l.placement === 'cc' ? `at c/c ${fmtNumber(l.spacing_before, 0)}` : (why[l.auto_reason] || 'auto spacing');
+    return `${l.id}: Ø${fmtNumber(l.dia, 0)} c/c ${fmtNumber(l.spacing_before, 0)} → ${barsText(l.count)} (${area}, ${place})`;
+  });
+  const st = res.stirrup;
+  // Hvorfor bøyla ble som den ble (sluttrunden): c/c fra s_l,max, Ø fra ρ_w,min.
+  let stWhy = '';
+  if (st && st.sl_max) {
+    const cc = st.spacing >= 200 && st.sl_max >= 200
+      ? `c/c ${fmtNumber(st.spacing, 0)} is the maximum used (s_l,max = 0.75·d = ${fmtNumber(st.sl_max, 0)} mm)`
+      : `c/c ${fmtNumber(st.spacing, 0)} = s_l,max = 0.75·d = ${fmtNumber(st.sl_max, 0)} mm rounded down to 25 mm`;
+    const asw = Number.isFinite(st.asw_s) && Number.isFinite(st.asw_s_min)
+      ? `A_sw/s ${fmtNumber(st.asw_s, 3)} ≥ ρ_w,min·b_w ${fmtNumber(st.asw_s_min, 3)} mm²/mm` : '';
+    const dia = st.dia_reason === 'rho_w_min'
+      ? `Ø${fmtNumber(st.dia, 0)} because Ø${fmtNumber(st.default_dia, 0)} at that c/c is below ρ_w,min (EC2 9.2.2(5))${asw ? `; ${asw}` : ''}`
+      : `Ø${fmtNumber(st.dia, 0)} is the default stirrup${asw ? ` and meets ρ_w,min (${asw})` : ''}`;
+    stWhy = ` (${cc}; ${dia})`;
+  }
+  const stirrup = st ? `outer stirrup Ø${fmtNumber(st.dia, 0)} c/c ${fmtNumber(st.spacing, 0)}${stWhy}` : '';
+  return `Converted to a 1000 mm wide beam${res.replacedParkedBeam ? ' (replaced the earlier beam)' : ''}: `
+    + [...parts, stirrup].filter(Boolean).join('; ')
+    + '. Inner stirrups are not added — see the s_t check. Switch to Slab to get the slab back.';
+}
+
+/** «1 bar» / «5 bars». */
+export function barsText(n) {
+  return `${n} bar${Number(n) === 1 ? '' : 's'}`;
+}
+
+/** «A_sw/s 0.524 mm²/mm» for én rad — samme tekst ved bygging og ved redigering. */
+function aswText(st) {
+  return `A<sub>sw</sub>/s ${fmtNumber(aswPerSpacing(st), 3)} mm²/mm`;
+}
+
+/**
+ * Antall bein for flere bøylerader, uten å legge sammen bein med ULIK c/c: «4 legs»
+ * når alle radene har samme c/c, ellers «2 legs c/c 150 + 1 leg c/c 300». Bein med
+ * ulik senteravstand er ikke like mange per meter, så summen ville vært feil tall.
+ */
+export function stirrupLegsText(list = []) {
+  const legs = (n) => `${n} leg${n === 1 ? '' : 's'}`;
+  const by = new Map();
+  for (const st of list) {
+    const key = Number(st.spacing);
+    by.set(key, (by.get(key) || 0) + (Number(st.legs) || 0));
+  }
+  if (by.size <= 1) return legs([...by.values()][0] || 0);
+  return [...by].map(([s, n]) => `${legs(n)} c/c ${fmtNumber(s, 0)}`).join(' + ');
+}
+
 const CALC_VERB = {
   bending: { short: 'Calculate M_Rd', long: 'Calculate bending resistance' },
   moment_curvature: { short: 'Calculate M–κ', long: 'Calculate moment–curvature' },
@@ -292,73 +370,759 @@ const CALC_VERB = {
  * ================================================================== */
 
 /**
- * Tolker korthåndslinja.
+ * Tolker korthåndslinja. Grammatikken (det samme står i `?`-hjelpen):
  *
- *   `3Ø20 b 50`      3 stk Ø20, underkant, d_c = 50
+ *   `3Ø20 b 50`       3 stk Ø20, underkant, d_c = 50
  *   `2x25 t`          2 stk Ø25, overkant, d_c avledet
- *   `Ø12 c113 b 31`   Ø12 c/c 113, underkant, d_c = 31
+ *   `Ø12 c113 b 31`   Ø12 c/c 113 (platelag), underkant, d_c = 31
  *   `Ø10/150`         Ø10 c/c 150, underkant, d_c avledet
  *
+ * v6 (sak #102) — jerngrupper i samme rad:
+ *
+ *   `+ 3Ø12 b`               samme rad som SIST tilføyde lag på samme kant
+ *   `+L1 3Ø12 b`             samme rad som L1 (formen `shorthandOf` skriver, så den runder)
+ *   `5Ø16 c200 b`            bjelke: 5 jern med c/c 200 (i stedet for automatisk fordeling)
+ *   `4Ø12 c200 o100`         … og forskjøvet 100 mm sideveis
+ *   `5Ø16 c200 + 4Ø12 c200 b` to grupper i SAMME nye rad; kant og d_c gjelder raden
+ *
+ * `s200` betyr det samme som `c200` (begge skrivemåtene brukes på tegninger).
+ * `dc50`/`d_c 50` er en eksplisitt d_c; et løst tall gjør det samme, som før.
+ *
+ * ALT SOM IKKE FORSTÅS, ER EN FEIL — med en melding som sier hva. Parseren før
+ * v6-rettingen tok hvert ukjent tall som d_c og hoppet stille over ukjent tekst:
+ * `5Ø16 c200 + 4Ø12 c200 b` ble ETT lag med d_c 4, og `Ø16 o100` ble d_c 100.
+ * Alle linjer den gamle parseren ga et fornuftig lag av, gir fortsatt nøyaktig
+ * det samme (differensialkorpuset i `v6-ui.test.mjs`); det som avvises nå, er
+ * linjer der den gamle tolkningen var en gjetning brukeren ikke kunne se.
+ *
+ * `c200` i en BJELKE betyr c/c-gruppe bare når et antall står foran (`5Ø16 c200`).
+ * Uten antall (`Ø12 c113`) er det platelaget det alltid har vært.
+ *
+ * `o<tall>` er sideforskyvning og gjelder BARE en bjelkegruppe med c/c. Uten c/c
+ * avvises den med en forklaring i stedet for å bli d_c, slik den ble før.
+ *
  * `b`/`bottom` og `t`/`top` er de engelske kantordene; de gamle norske
- * (`uk`/`underkant`/`bunn`, `ok`/`overkant`/`topp`) godtas FORTSATT — å fjerne
- * dem ville vært å ta noe fra brukeren uten grunn, bare fordi skjermteksten nå
- * er engelsk.
+ * (`uk`/`underkant`/`bunn`, `ok`/`overkant`/`topp`) godtas FORTSATT.
  *
- * `dcGiven` sier om brukeren SKREV `d_c`. Merk at et NYTT lag likevel alltid
- * legges inn med `dc_auto: true` av `store.addLayer` (endringsrunde 2 §3.4) —
- * det er `addFromShorthand()` under som, når `dcGiven` er sann, ETTERSENDER
- * verdien som en egen `updateLayer`-kall, for det er DEN handlingen som låser
- * laget (§3.1: «brukeren skriver en verdi i d_c-feltet»).
+ * `dcGiven` sier om brukeren SKREV `d_c`. Selve innleggingen går gjennom
+ * `applyShorthand`, som både forhåndsvisningen og «Add» bruker.
  *
- * @returns {{mode:string, dia:number, count?:number, spacing?:number,
- *            edge:string, dc:number, dcGiven:boolean}|null} `null` ved uleselig linje
+ * @returns {null|{error:string}|{mode:string, dia:number, count?:number, spacing?:number,
+ *            y_offset?:number, row_with?:string, rowRequested?:boolean, groups?:Array<object>,
+ *            edge:string, dc:number, dcGiven:boolean}}
+ *          `null` for en tom linje, `{error}` for en linje som ikke kan legges inn.
+ *          Én gruppe gir den flate formen fra før; flere grupper legger i tillegg
+ *          alle i `groups` (den første står også flatt).
  */
 export function parseShorthand(raw, state = {}) {
-  let t = ` ${String(raw ?? '').toLowerCase().replace(/,/g, '.').trim()} `;
-  if (!t.trim()) return null;
+  const src = String(raw ?? '').trim();
+  if (!src) return null;
+  // Samme lengde etter `toLowerCase` for alt vi godtar (ASCII og Ø/ø), så indekser
+  // fra `src` gjelder i `t` også — id-en må leses med sin egen store/små bokstav.
+  let t = src.toLowerCase().replace(/,/g, '.');
+  let srcRest = src;
+  const layers = Array.isArray(state.layers) ? state.layers.filter(Boolean) : [];
 
-  let edge = 'bottom';
-  if (/\b(ok|overkant|topp|top|t)\b/.test(t)) {
-    edge = 'top';
-    t = t.replace(/\b(ok|overkant|topp|top|t)\b/g, ' ');
-  } else {
-    t = t.replace(/\b(uk|underkant|bunn|bottom|b)\b/g, ' ');
+  // `+` FØRST: `+l2` ville ellers latt `l2` bli stående som ukjent tekst.
+  let rowRequested = false;
+  let target = null;
+  const lead = src.match(/^\+\s*/);
+  if (lead) {
+    rowRequested = true;
+    t = t.slice(lead[0].length);
+    srcRest = srcRest.slice(lead[0].length);
+    const tok = (srcRest.match(/^\S+/) || [''])[0];
+    // Først en id som FINNES (uansett form — en lastet fil kan ha `UK1` eller `A`),
+    // deretter noe som ser ut som en id, så meldingen kan si at den mangler.
+    const exact = layers.find((l) => String(l.id) === tok)
+      || layers.find((l) => String(l.id).toLowerCase() === tok.toLowerCase());
+    if (tok && exact && !EDGE_WORD.test(` ${tok.toLowerCase()} `)) {
+      target = exact;
+    } else if (/^[a-z_][\w.-]*$/i.test(tok) && !EDGE_WORD.test(` ${tok.toLowerCase()} `)
+               && !/^(dc|d_c|o|c|s|cc)\d/i.test(tok)) {
+      return { error: `${tok} does not exist — layers here: ${layers.map((l) => l.id).join(', ') || 'none'}.` };
+    }
+    if (target) {
+      t = t.slice(tok.length);
+      srcRest = srcRest.slice(tok.length);
+    }
   }
 
-  let spacing = null;
-  let m = t.match(/(?:c\/?c|cc|c|\/)\s*(\d+(?:\.\d+)?)/);
-  if (m) { spacing = Number(m[1]); t = t.replace(m[0], ' '); }
+  // «mm» etter et tall er bare enheten (`c200mm`).
+  t = ` ${t.replace(/(\d)\s*mm\b/g, '$1')} `;
+  // Kantord limt til et tall (`3Ø20b`, `b50`, `t50`) skilles ut. Den gamle parseren
+  // godtok `b50`/`3Ø20b` (kanten var uansett «bottom»), men leste `t50` og `3Ø20t`
+  // stille som UNDERKANT — `\b` ser ingen ordgrense mellom `t` og et siffer.
+  t = t.replace(/(\d)(ok|uk|t|b)(?![a-zø])/g, '$1 $2').replace(/(?<![a-zø])(ok|uk|t|b)(?=\d)/g, '$1 ');
+  if (/\+\s*\+/.test(t) || /\+\s*$/.test(t) || /^\s*\+/.test(t)) {
+    return { error: 'Empty group between “+” signs.' };
+  }
+
+  const isSlab = state.sectionType === 'slab';
+  const segments = t.split('+');
+  const groups = [];
+  const edges = new Set();
+  const dcs = [];
+  for (let k = 0; k < segments.length; k++) {
+    const g = parseGroup(segments[k], isSlab);
+    if (g.error) return { error: segments.length > 1 ? `Group ${k + 1}: ${g.error}` : g.error };
+    g.edges.forEach((e) => edges.add(e));
+    dcs.push(...g.dcs);
+    groups.push(g.group);
+  }
+
+  if (edges.size > 1) return { error: 'Both top and bottom given — use one of t / b.' };
+  if (dcs.length > 1) {
+    return { error: `Two d_c values (${dcs.join(' and ')}) — give d_c once for the row, or leave it out.` };
+  }
+  const modes = new Set(groups.map((g) => g.mode));
+  if (modes.size > 1) {
+    return { error: `${MODE_MIX_TEXT} — write every group as nØd (count) or every group as Ød c… (per metre).` };
+  }
+
+  let edge = edges.size ? [...edges][0] : 'bottom';
+  if (target) {
+    if (edges.size && target.edge !== edge) {
+      return { error: `${target.id} is on the ${target.edge} edge — write ${target.edge === 'top' ? 't' : 'b'}, or leave out +${target.id}.` };
+    }
+    edge = target.edge === 'top' ? 'top' : 'bottom';
+  } else if (rowRequested) {
+    // «Sist tilføyde lag på samme kant» = det siste i `layers` på kanten: storen
+    // legger nye lag til bakerst, og duplikater rett etter kilden.
+    target = layers.filter((l) => l.edge === edge).pop() || null;
+  }
+  if (target) {
+    const problem = rowLinkProblem({ ...groups[0], id: '__new__', edge, row_with: target.id }, layers);
+    if (problem === 'row_with_mode_mismatch') {
+      return { error: `${MODE_MIX_TEXT}: ${target.id} is ${target.mode === 'spacing' ? 'per metre' : 'a bar count'}.` };
+    }
+    if (problem) return { error: `Cannot share a row with ${target.id}: ${ROW_PROBLEM_TEXT[problem] || problem}.` };
+  }
+
+  const dcGiven = dcs.length > 0;
+  const out = { ...groups[0], edge, dc: dcGiven ? dcs[0] : suggestedDc(state, groups[0].dia), dcGiven };
+  if (rowRequested) {
+    out.rowRequested = true;
+    if (target) out.row_with = target.id;
+  }
+  if (groups.length > 1) out.groups = groups;
+  return out;
+}
+
+/**
+ * Laget tilbake til korthånd — brukes i hjelpeteksten og ved duplisering.
+ *
+ * Runder med `parseShorthand`: en delt rad skrives `+L1 …` (eksplisitt mål, ikke
+ * bare `+`, som ville betydd «siste lag på kanten» og kunne pekt et annet sted),
+ * bjelkens c/c som `c200` og forskyvningen som `o100`. Id-en skrives som den er
+ * (`+UK1`), og parseren slår den opp slik. Et lag uten de nye feltene gir nøyaktig
+ * den gamle strengen.
+ */
+export function shorthandOf(layer = {}) {
+  const e = layer.edge === 'top' ? 't' : 'b';
+  const row = layer.row_with ? `+${layer.row_with} ` : '';
+  if (layer.mode === 'spacing') {
+    return `${row}Ø${layer.dia} c${fmtNumber(layer.spacing, 0)} ${e} ${fmtNumber(layer.dc, 0)}`;
+  }
+  const cc = Number(layer.spacing) > 0 ? ` c${fmtInput(layer.spacing, 1)}` : '';
+  const off = cc && Number(layer.y_offset) ? ` o${fmtInput(layer.y_offset, 1)}` : '';
+  return `${row}${layer.count}Ø${layer.dia}${cc}${off} ${e} ${fmtNumber(layer.dc, 0)}`;
+}
+
+/**
+ * Korthånden i `?`-hjelpen. Hvert eksempel er en linje parseren GODTAR (testet i
+ * `v6-ui.test.mjs`), så hjelpen kan ikke love noe parseren har sluttet å forstå.
+ */
+export const SHORTHAND_HELP = Object.freeze([
+  { line: '4Ø16 b', help: '4 bars Ø16 at the bottom; d_c is derived (next in the EC2 8.2 stack). Also 4x16, 4ø16.' },
+  { line: '5Ø12 t 45', help: 't = top, b = bottom (default). A plain number is d_c in mm — or write dc45.' },
+  { line: '+ 3Ø12 b', help: '+ first: same row as the last layer on that edge; the bars are interleaved.' },
+  { line: '+L1 2Ø20 b', help: 'Same row as layer L1 (any layer id). The row decides d_c.' },
+  { line: '5Ø16 c200 b', help: 'Beam: 5 bars at c/c 200 (s200 also works), centred.' },
+  { line: '4Ø12 c200 o100 b', help: 'o100 shifts a c/c group 100 mm sideways — needs a count and a c/c.' },
+  { line: '5Ø16 c200 + 4Ø12 c200 b', help: 'Two groups in one new row. Same c/c on top of each other is offset s/2 automatically.' },
+  { line: 'Ø12 c150 b', help: 'Slab (or per metre): Ø12 at c/c 150. Also Ø12/150.' },
+]);
+
+/** Kantordene, som hele ord (`\b` uten `u`-flagg, som parseren alltid har brukt). */
+const EDGE_WORD = /\b(ok|overkant|topp|top|t|uk|underkant|bunn|bottom|b)\b/;
+const TOP_WORDS = new Set(['ok', 'overkant', 'topp', 'top', 't']);
+
+/** Antall mot per meter. Den gamle teksten («bars and c/c cannot be mixed») var feil:
+ *  en bjelkegruppe MED c/c (`4Ø12 c200`) kan godt dele rad med auto-jern. */
+const MODE_MIX_TEXT = 'A row cannot mix a bar count (e.g. 4Ø12) with bars per metre (e.g. Ø12 c150)';
+
+/**
+ * Én gruppe (`5Ø16 c200 o100`) pluss de kant-/d_c-ordene som står i samme bit.
+ * Rekkefølgen på mønstrene er den gamle parserens (kant → c/c → antall×Ø → Ø),
+ * så alt den godtok, leses likt; nytt er at resten MÅ være tomt.
+ */
+function parseGroup(seg, isSlab) {
+  let t = ` ${seg} `;
+  const edges = [];
+  const dcs = [];
+  t = t.replace(new RegExp(EDGE_WORD.source, 'g'), (w) => {
+    edges.push(TOP_WORDS.has(w) ? 'top' : 'bottom');
+    return ' ';
+  });
+  t = t.replace(/(?<![a-zø])d_?c\s*[=:]?\s*(\d+(?:\.\d+)?)/g, (_, v) => { dcs.push(Number(v)); return ' '; });
+
+  const spacings = [];
+  t = t.replace(/(?<![a-zø])(?:c\/?c|c|s|\/)\s*(\d+(?:\.\d+)?)/g, (_, v) => { spacings.push(Number(v)); return ' '; });
+  if (spacings.length > 1) return { error: `Two spacings (${spacings.join(' and ')}) in one group.` };
+  const spacing = spacings.length ? spacings[0] : null;
 
   let count = null;
   let dia = null;
-  m = t.match(/(\d+)\s*[x×*]\s*(?:ø|o)?\s*(\d+(?:\.\d+)?)/);
-  if (m) { count = Number(m[1]); dia = Number(m[2]); t = t.replace(m[0], ' '); }
-  if (dia === null) {
-    m = t.match(/(\d+)\s*ø\s*(\d+(?:\.\d+)?)/);
-    if (m) { count = Number(m[1]); dia = Number(m[2]); t = t.replace(m[0], ' '); }
-  }
-  if (dia === null) {
-    m = t.match(/ø\s*(\d+(?:\.\d+)?)/);
-    if (m) { dia = Number(m[1]); t = t.replace(m[0], ' '); }
-  }
-  if (dia === null || !(dia > 0)) return null;
+  const take = (re, withCount) => {
+    if (dia !== null) return;
+    const m = t.match(re);
+    if (!m) return;
+    if (withCount) { count = Number(m[1]); dia = Number(m[2]); } else dia = Number(m[1]);
+    t = t.replace(m[0], ' ');
+  };
+  take(/(\d+)\s*[x×*]\s*(?:ø|o)?\s*(\d+(?:\.\d+)?)/, true);
+  take(/(\d+)\s*ø\s*(\d+(?:\.\d+)?)/, true);
+  take(/ø\s*(\d+(?:\.\d+)?)/, false);
+  if (dia === null) return { error: 'No bar size — write e.g. 4Ø16, 2x25 or Ø12 c150.' };
+  if (!(dia > 0)) return { error: `Bar size Ø${dia} is not a diameter.` };
+  if (/ø\s*\d|\d\s*[x×*]\s*\d/.test(t)) return { error: 'Two bar sizes in one group — separate groups with “+”, e.g. 4Ø16 + 3Ø12 b.' };
+  if (count !== null && !(Number.isInteger(count) && count >= 1)) return { error: `Bar count ${count} — needs at least 1.` };
 
-  const rest = (t.match(/\d+(?:\.\d+)?/g) || []).map(Number);
-  const dcGiven = rest.length > 0;
-  const dc = dcGiven ? rest[0] : suggestedDc(state, dia);
+  // Sideforskyvning (`o100`, `o-50`). ETTER Ø-mønstrene: `2xo25` bruker `o` som Ø.
+  let yOffset = null;
+  t = t.replace(/(?<![a-zø])o\s*(-?\d+(?:\.\d+)?)/g, (_, v) => { yOffset = Number(v); return ' '; });
 
-  if (spacing !== null) {
-    return { mode: 'spacing', dia, spacing, edge, dc, dcGiven };
+  // Resten: løse tall er d_c (som før); alt annet er ukjent og stopper linja.
+  for (const tok of t.trim().split(/\s+/).filter(Boolean)) {
+    if (/^\d+(?:\.\d+)?$/.test(tok)) dcs.push(Number(tok));
+    else return { error: `Don’t understand “${tok}”. Press ? for the shorthand.` };
   }
-  return { mode: 'bars', dia, count: count === null ? 1 : count, edge, dc, dcGiven };
+
+  const beamSpacing = !isSlab && spacing !== null && count !== null;
+  // c/c UTEN antall i en bjelke (sluttrunden, punkt 1): så mange jern som får plass
+  // (`barsFitAtSpacing`), ikke et platelag per meter. Antallet finnes først når laget
+  // står i snittet, så `applyShorthand` regner det ut; `fit` sier at det skal skje.
+  const beamFit = !isSlab && spacing !== null && count === null;
+  if (yOffset !== null && !beamSpacing) {
+    return {
+      error: isSlab
+        ? `Offset o${yOffset} is for beam groups at c/c — slab rows interleave by themselves.`
+        : `Offset o${yOffset} needs a bar count and a c/c, e.g. 4Ø12 c200 o${yOffset}.`,
+    };
+  }
+  let group;
+  if (beamFit) {
+    if (!(spacing > 0)) return { error: 'The c/c must be larger than 0.' };
+    group = { mode: 'bars', dia, count: 1, spacing, fit: true };
+  } else if (spacing !== null && !beamSpacing) {
+    if (!(spacing > 0)) return { error: 'The c/c must be larger than 0.' };
+    group = { mode: 'spacing', dia, spacing };
+  } else {
+    group = { mode: 'bars', dia, count: count === null ? 1 : count };
+    if (beamSpacing) {
+      if (!(spacing > 0)) return { error: 'The c/c must be larger than 0.' };
+      group.spacing = spacing;
+    }
+    // Forskyvningen gjelder bare en gruppe med egen c/c (spec §1.1).
+    if (beamSpacing && yOffset !== null && yOffset !== 0) group.y_offset = yOffset;
+  }
+  return { group, edges, dcs };
 }
 
-/** Laget tilbake til korthånd — brukes i hjelpeteksten og ved duplisering. */
-export function shorthandOf(layer = {}) {
-  const e = layer.edge === 'top' ? 't' : 'b';
-  return layer.mode === 'spacing'
-    ? `Ø${layer.dia} c${fmtNumber(layer.spacing, 0)} ${e} ${fmtNumber(layer.dc, 0)}`
-    : `${layer.count}Ø${layer.dia} ${e} ${fmtNumber(layer.dc, 0)}`;
+/** Gruppene i en tolket linje — `groups` når det er flere, ellers den flate formen. */
+function shorthandGroups(p) {
+  if (Array.isArray(p.groups) && p.groups.length) return p.groups;
+  const { mode, dia, count, spacing, y_offset, fit } = p;
+  const g = { mode, dia };
+  if (mode === 'spacing') g.spacing = spacing;
+  else {
+    g.count = count;
+    if (Number(spacing) > 0) g.spacing = spacing;
+    if (Number(y_offset)) g.y_offset = y_offset;
+    if (fit) g.fit = true;
+  }
+  return [g];
+}
+
+/**
+ * Legger en tolket linje inn i `store` — ÉN vei, brukt både av «Add» (den ekte
+ * storen) og av forhåndsvisningen (en kopi, `planShorthand`). Det er det som gjør
+ * at forhåndsvisningen ikke kan si noe annet enn det som blir lagt inn: før gikk
+ * de to hver sin vei, og `4Ø16 b` ble vist på d_c 53 og lagt inn stablet på 90.
+ *
+ * `store.addLayer` stabler ALLTID det nye laget med `dc_auto: true` (§3.4); en
+ * d_c brukeren skrev, ettersendes som `updateLayer`, for DET er handlingen som
+ * låser laget (§3.1). Den låser den FØRSTE gruppen — de andre i samme rad legger
+ * seg an mot samme flate (`recomputeAutoDc`).
+ *
+ * @returns {string[]} id-ene til lagene som ble lagt inn
+ */
+export function applyShorthand(store, p) {
+  const ids = [];
+  const groups = shorthandGroups(p);
+  groups.forEach((g, k) => {
+    const rowWith = k === 0 ? p.row_with : ids[0];
+    const { fit: _fit, ...fields } = g;
+    const layer = store.addLayer({ ...fields, edge: p.edge, ...(rowWith ? { row_with: rowWith } : {}) });
+    ids.push(layer.id);
+  });
+  if (p.dcGiven && !p.row_with) store.updateLayer(ids[0], { dc: p.dc });
+  // c/c uten antall i en bjelke: antallet som får plass, regnet når laget står i
+  // raden (med sin d_c og sine naboer) — i rekkefølge, så en gruppe nr. 2 med samme
+  // c/c flettes inn mellom jernene til nr. 1 (`barsFitAtSpacing`).
+  groups.forEach((g, k) => {
+    if (!g.fit) return;
+    const st = store.getState();
+    const layer = st.layers.find((l) => l.id === ids[k]);
+    const fit = barsFitAtSpacing(layer, barGeometry(st), st);
+    store.updateLayer(ids[k], { count: fit.count, ...(fit.y_offset ? { y_offset: fit.y_offset } : {}) });
+  });
+  return ids;
+}
+
+/**
+ * Jernene i raden laget ligger i, og radens verste nabopar og overheng — samme
+ * regnestykke som `rowSpacingIssues` i section.js (barPositions + minClearBetween
+ * + bøylas innerside), men med lagene som OBJEKTER, så teksten kan si hvilke to
+ * grupper som kolliderer. Brukes av forhåndsvisningen og av valideringsmeldingene.
+ *
+ * @returns {{row:object, worst:null|{a:object,b:object,free:number,need:number}, failing:number,
+ *            outside:null|{bar:object, over:number}}|null}
+ */
+export function rowClearance(state, layerId) {
+  const layers = state.layers || [];
+  const row = layerRows(layers).find((r) => r.layers.some((l) => l.id === layerId));
+  if (!row) return null;
+  const geometry = barGeometry(state);
+  const opts = barPlacementOpts(state);
+  const bars = [];
+  for (const l of row.layers) for (const p of barPositions(l, geometry, opts) || []) bars.push({ ...p, layer: l });
+  bars.sort((a, b) => a.y - b.y);
+  let worst = null;
+  let failing = 0;
+  for (let k = 0; k + 1 < bars.length; k++) {
+    const a = bars[k];
+    const b = bars[k + 1];
+    const free = (b.y - a.y) - (Number(a.dia) + Number(b.dia)) / 2;
+    const need = minClearBetween(a.dia, b.dia, state.spacing);
+    if (free < need - 1e-9) {
+      failing += 1;
+      if (!worst || need - free > worst.need - worst.free) worst = { a, b, free, need };
+    }
+  }
+  let outside = null;
+  if (row.layers[0].mode !== 'spacing' && bars.length) {
+    const span = layerSpan(row.layers[0], geometry);
+    if (!(geometry.polygon && !span)) {
+      const yc = span ? (span[0] + span[1]) / 2 : 0;
+      const inner = (span ? (span[1] - span[0]) / 2 : Number(geometry.b) / 2)
+        - (Number(state.cover_side) || 0) - (Number(opts.stirrup_dia) || 0);
+      const first = bars[0];
+      const last = bars[bars.length - 1];
+      const overL = (yc - inner) - (first.y - first.dia / 2);
+      const overR = (last.y + last.dia / 2) - (yc + inner);
+      if (Math.max(overL, overR) > 1e-6) outside = overL >= overR ? { bar: first, over: overL } : { bar: last, over: overR };
+    }
+  }
+  return { row, worst, failing, outside };
+}
+
+/** «Ø16 (L1)» — jernet med laget det hører til, for meldinger. */
+function barName(bar) {
+  return `Ø${fmtNumber(bar.dia, 0)} (${bar.layer.id})`;
+}
+
+/** Fri avstand-meldingen på engelsk med tall, felles for forhåndsvisning og validering. */
+function clearanceText(worst, failing) {
+  // Negativ fri avstand er overlapp — «-9 mm clear» leses som en trykkfeil.
+  const gap = worst.free < 0 ? `overlap by ${fmtNumber(-worst.free, 1)} mm` : `have ${fmtNumber(worst.free, 1)} mm clear`;
+  return `${barName(worst.a)} and ${barName(worst.b)} ${gap}, `
+    + `EC2 8.2(2) needs ${fmtNumber(worst.need, 1)} mm`
+    + (failing > 1 ? ` (${failing} neighbouring pairs too close)` : '');
+}
+
+/**
+ * Det linja VIL gjøre: tilstanden etter at den er lagt inn (regnet med `applyShorthand`
+ * på en kopi av storen) og det som er galt med den.
+ *
+ * `errors` stopper «Add»; `notes` er opplysninger (automatisk forskyvning, at det
+ * ikke fantes noe lag å dele rad med). `parsed` er linja slik den SKAL legges inn —
+ * med en eventuell automatisk forskyvning — og er det «Add» sender til storen.
+ *
+ * AUTOMATISK FORSKYVNING: `Ø16 c200 + Ø12 c200` betyr for en ingeniør «flettet», ikke
+ * «oppå hverandre». Har en ny c/c-gruppe ingen `o` og kolliderer med en gruppe med
+ * SAMME c/c i raden, forskyves den s/2 — men bare når det faktisk løser kollisjonen.
+ * Ellers står kollisjonen som feil med forslaget.
+ */
+export function planShorthand(p, state = {}) {
+  if (!p) return null;
+  if (p.error) return { errors: [esc(p.error)], notes: [], parsed: p };
+  const simulate = (q) => {
+    const st = createStore(state);
+    const ids = applyShorthand(st, q);
+    return { ids, next: st.getState() };
+  };
+  const collisionOf = (sim) => {
+    for (const id of sim.ids) {
+      const c = rowClearance(sim.next, id);
+      if (c && c.worst && (sim.ids.includes(c.worst.a.layer.id) || sim.ids.includes(c.worst.b.layer.id))) return c;
+    }
+    return null;
+  };
+
+  let parsed = p;
+  let sim = simulate(parsed);
+  const notes = [];
+  const errors = [];
+
+  let hit = collisionOf(sim);
+  // Forskyvningen ville løst kollisjonen, men lagt jern utenfor bøylen: da skal
+  // forslaget ikke være «o100» (som ville gitt en ny feil).
+  let offsetOutside = false;
+  if (hit) {
+    const groups = shorthandGroups(parsed).map((g) => ({ ...g }));
+    let fixed = null;
+    const outsideOf = (s) => s.ids.some((id) => {
+      const c = rowClearance(s.next, id);
+      return c && c.outside;
+    });
+    // Bakfra: i `Ø16 c200 + Ø12 c200` er det Ø12 som skal flyttes, ikke gruppen
+    // brukeren skrev først (og som de andre forholder seg til).
+    groups.map((g, k) => [g, k]).reverse().forEach(([g, k]) => {
+      if (fixed || !(Number(g.spacing) > 0) || g.y_offset || g.mode !== 'bars') return;
+      const mine = sim.ids[k];
+      const other = [hit.worst.a.layer, hit.worst.b.layer].find((l) => l.id !== mine);
+      const meInPair = hit.worst.a.layer.id === mine || hit.worst.b.layer.id === mine;
+      if (!meInPair || !other || Number(other.spacing) !== Number(g.spacing)) return;
+      const trial = groups.map((x) => ({ ...x }));
+      trial[k].y_offset = (Number(other.y_offset) || 0) + Number(g.spacing) / 2;
+      const q = trial.length > 1 ? { ...parsed, ...trial[0], groups: trial } : { ...parsed, ...trial[0] };
+      const s2 = simulate(q);
+      if (!collisionOf(s2)) {
+        if (!outsideOf(s2)) fixed = { q, s2, off: trial[k].y_offset };
+        else offsetOutside = true;
+      }
+    });
+    if (fixed) {
+      parsed = fixed.q;
+      sim = fixed.s2;
+      hit = null;
+      notes.push(`offset ${fmtNumber(fixed.off, 0)} mm (auto), interleaved`);
+    }
+  }
+  if (hit && hit.worst.a.layer.id === hit.worst.b.layer.id) {
+    // Jern i SAMME gruppe for nære hverandre: gruppen får ikke plass. MÅLT før: «+ 20Ø20 b»
+    // ga «collides with the other group: Ø20 (L10) and Ø20 (L10) …» — en gruppe som
+    // kolliderte med seg selv, under en id som ikke fantes ennå.
+    const w = hit.worst;
+    const n = Number(w.a.layer.count) || barsText(layerBarCount(w.a.layer));
+    const gap = w.free < 0 ? `the bars overlap by ${fmtNumber(-w.free, 1)} mm` : `clear distance ${fmtNumber(w.free, 1)} mm`;
+    errors.push(`${esc(String(n))} bars do not fit: ${gap} &lt; ${fmtNumber(w.need, 1)} mm (EC2 8.2(2)) — use fewer bars, a larger c/c or a separate row`);
+  } else if (hit) {
+    const other = sim.ids.includes(hit.worst.a.layer.id) ? hit.worst.b : hit.worst.a;
+    const mine = other === hit.worst.a ? hit.worst.b : hit.worst.a;
+    const step = Number(mine.layer.spacing) > 0 ? Number(mine.layer.spacing) / 2 : 100;
+    const who = sim.ids.includes(other.layer.id) ? 'the other new group' : other.layer.id;
+    // Et lag som ennå ikke er lagt inn, heter «new», ikke id-en kopien fikk.
+    const name = (bar) => `Ø${fmtNumber(bar.dia, 0)} (${sim.ids.includes(bar.layer.id) ? 'new' : bar.layer.id})`;
+    const gap = hit.worst.free < 0 ? `overlap by ${fmtNumber(-hit.worst.free, 1)} mm` : `have ${fmtNumber(hit.worst.free, 1)} mm clear`;
+    const text = `${name(hit.worst.a)} and ${name(hit.worst.b)} ${gap}, EC2 8.2(2) needs ${fmtNumber(hit.worst.need, 1)} mm`
+      + (hit.failing > 1 ? ` (${hit.failing} neighbouring pairs too close)` : '');
+    errors.push(`collides with ${esc(who)}: ${esc(text)} — `
+      + (offsetOutside
+        ? `an offset of ${fmtNumber(step, 0)} would put bars outside the stirrup — use fewer bars or a separate row`
+        : Number(mine.layer.spacing) > 0 ? `add an offset, e.g. o${fmtNumber(step, 0)}` : 'use fewer bars or a separate row'));
+  }
+
+  const added = sim.ids.map((id) => sim.next.layers.find((l) => l.id === id)).filter(Boolean);
+  // Utenfor bøylen — sideveis (raden er for bred) og loddrett (d_c for liten).
+  for (const id of sim.ids) {
+    const c = rowClearance(sim.next, id);
+    if (c && c.outside && sim.ids.includes(c.outside.bar.layer.id)) {
+      errors.push(`the outer ${esc(barName(c.outside.bar))} is ${fmtNumber(c.outside.over, 1)} mm outside the stirrup — fewer bars or a smaller c/c`);
+      break;
+    }
+  }
+  if (parsed.dcGiven && !parsed.row_with) {
+    const l = added[0];
+    const need = suggestedDc(sim.next, l.dia);
+    if (Number(l.dc) < need - 1e-6) {
+      const st = stirrupCoverDia(sim.next);
+      errors.push(`d<sub>c</sub> ${fmtNumber(l.dc, 1)} puts Ø${fmtNumber(l.dia, 0)} outside the stirrup — needs ≥ `
+        + `cover ${fmtNumber(sim.next.cover, 0)}${st > 0 ? ` + stirrup Ø${fmtNumber(st, 0)}` : ''} + Ø${fmtNumber(l.dia, 0)}/2 = ${fmtNumber(need, 1)} mm`);
+    }
+  }
+  if (parsed.dcGiven && parsed.row_with) {
+    // Raden bestemmer d_c for et lag som blir med i en eksisterende rad. Samme tall
+    // (det `shorthandOf` skriver) er greit; et annet ville flyttet hele raden.
+    const l = added[0];
+    if (Math.abs(Number(l.dc) - Number(parsed.dc)) > 0.5) {
+      errors.push(`the row of ${esc(parsed.row_with)} puts Ø${fmtNumber(l.dia, 0)} at d<sub>c</sub> ${fmtNumber(l.dc, 1)} — leave out d<sub>c</sub>`);
+    }
+  }
+  if (parsed.rowRequested && !parsed.row_with) {
+    notes.push(`no layer on the ${parsed.edge} edge to share a row with — own row`);
+  }
+  return { errors, notes, parsed, ids: sim.ids, added, next: sim.next };
+}
+
+/**
+ * Hva linja BLIR, i ord, før brukeren trykker Enter (v6 §5). Regnet på tilstanden
+ * `planShorthand` gir — den samme `applyShorthand` som «Add» bruker.
+ *
+ * Et vanlig lag uten merknader gir NØYAKTIG den gamle linja.
+ *
+ * @param {object|null} p svaret fra `parseShorthand`
+ * @param {object} state
+ * @returns {string} HTML
+ */
+export function shorthandPreview(p, state = {}) {
+  if (!p) return '';
+  const plan = planShorthand(p, state);
+  if (p.error) return `<span class="text-rose-400">✕ ${plan.errors[0]}</span>`;
+  const q = plan.parsed;
+  // Gruppene slik de BLIR lagt inn: et antall som regnes ut (`fit`) står først i
+  // lagene `planShorthand` la inn på kopien, ikke i den tolkede linja.
+  const added = plan.added;
+  const groups = shorthandGroups(q).map((g, k) => (g.fit && added[k]
+    ? { ...g, count: added[k].count, ...(Number(added[k].y_offset) ? { y_offset: added[k].y_offset } : {}) }
+    : g));
+  const fitText = (g, k) => {
+    if (!g.fit || !added[k]) return '';
+    const f = barsFitAtSpacing(added[k], barGeometry(plan.next), plan.next);
+    return ` (fits ${f.count} in ${fmtNumber(f.inner_width, 0)} mm${f.interleaved_with ? `, interleaved with ${esc(f.interleaved_with)}` : ''})`;
+  };
+  const dcText = (l) => fmtNumber(l.dc, 1);
+  const dcPart = `d<sub>c</sub> ${[...new Set(added.map(dcText))].join(' / ')}${q.dcGiven ? '' : ' (derived 🔒)'}`;
+  const area = groups.reduce((sum, g) => sum + layerArea(g), 0);
+  const tail = (plan.errors.length ? ` · <span class="text-rose-400">✕ ${plan.errors.join('; ')}</span>` : '')
+    + (plan.notes.length ? ` · <span class="text-amber-300">${plan.notes.join('; ')}</span>` : '');
+
+  const plain = groups.length === 1 && !q.rowRequested && !(Number(groups[0].spacing) > 0 && groups[0].mode === 'bars');
+  if (plain) {
+    const g = groups[0];
+    return `→ ${g.mode === 'bars' ? `${g.count} × Ø${g.dia}` : `Ø${g.dia} c/c ${fmtNumber(g.spacing, 0)}`} · `
+      + `${q.edge === 'bottom' ? 'Bottom' : 'Top'} · ${dcPart} · A<sub>s</sub> ${fmtArea(area)} mm²${tail}`;
+  }
+
+  const parts = [groups.map((g, k) => (g.mode === 'bars'
+    ? `${g.count} × Ø${g.dia}${Number(g.spacing) > 0 ? ` c/c ${fmtNumber(g.spacing, 0)}` : ''}${Number(g.y_offset) ? ` o${fmtNumber(g.y_offset, 0)}` : ''}${fitText(g, k)}`
+    : `Ø${g.dia} c/c ${fmtNumber(g.spacing, 0)}`)).join(' + ')];
+  parts.push(q.edge === 'bottom' ? 'Bottom' : 'Top');
+  if (q.row_with) parts.push(`same row as ${esc(q.row_with)}`);
+  else if (groups.length > 1) parts.push('one new row');
+  // Mønsteret bare når raden faktisk går opp — «interleaved» om jern som ligger
+  // oppå hverandre ville vært nettopp den stille løgnen vi retter.
+  if (!plan.errors.length && added.length) {
+    const row = layerRows(plan.next.layers).find((r) => r.layers.some((l) => l.id === added[0].id));
+    if (row && row.layers.length > 1 && q.mode === 'bars') parts.push(rowPatternText(row, plan.next));
+  }
+  parts.push(dcPart);
+  parts.push(`A<sub>s</sub> ${fmtArea(area)} mm²`);
+  return `→ ${parts.join(' · ')}${tail}`;
+}
+
+/**
+ * Kodene fra v6 (sak #102) som peker på ETT lag eller ÉN bøylerad. `validate()` gir
+ * dem en norsk melding med navnet i; den engelske teksten fra `CODE_MESSAGES` er
+ * generell, så hvilket lag det gjelder legges til her — lest av feltstien
+ * (`layers.2.count`, `shear.stirrups.1.legs`), ikke av den norske teksten.
+ *
+ * Bare for de nye kodene: de gamle meldingene skal se ut som før.
+ */
+const V6_LOCATED_CODES = new Set([
+  'row_with_dangling', 'row_with_cycle', 'row_with_other_edge', 'row_with_prestress',
+  'row_with_mode_mismatch', 'row_bars_too_close', 'row_bars_outside_stirrup',
+  'stirrup_kind_invalid', 'stirrup_legs_invalid', 'stirrup_leg_y_invalid',
+  'stirrup_row_spacing_ignored', 'stirrup_legs_too_close', 'stirrup_leg_without_bar',
+  'spacing_layer_in_beam', 'stirrup_fywk_too_high', 'stirrup_fywk_out_of_range',
+]);
+
+/** « (layer L2)» / « (stirrup row S2)» for en v6-kode, ellers tom streng. HTML-escapet. */
+export function validationWhere(issue, state = {}) {
+  if (!issue) return '';
+  const path = String(issue.field || '');
+  // De gamle bøylekodene peker også på én rad; med FLERE rader må meldingen si hvilken,
+  // ellers står samme tekst to ganger uten at noen kan se hvorfor. Med én rad: som før.
+  const manyRows = ((state.shear || {}).stirrups || []).length > 1 && /^shear\.stirrups\.\d/.test(path);
+  if (!V6_LOCATED_CODES.has(issue.code) && !manyRows) return '';
+  let m = path.match(/^layers\.(\d+)\b/);
+  if (m) {
+    const l = (state.layers || [])[Number(m[1])];
+    return l ? ` <span class="opacity-75">(layer ${esc(l.id)})</span>` : '';
+  }
+  m = path.match(/^shear\.stirrups\.(\d+)\b/);
+  if (m) {
+    const st = ((state.shear || {}).stirrups || [])[Number(m[1])];
+    return st ? ` <span class="opacity-75">(stirrup row ${esc(st.id)})</span>` : '';
+  }
+  return '';
+}
+
+/**
+ * Hvilket lag / hvilken bøylerad en valideringsmelding gjelder, lest av feltstien
+ * (`layers.2.count` → laget, `shear.stirrups.1.legs` → bøyleraden, `shear.stirrups`
+ * → bøyleboksen). `null` når meldingen ikke peker på noe i armeringen.
+ */
+export function issueTarget(issue, state = {}) {
+  const path = String(issue?.field || '');
+  let m = path.match(/^layers\.(\d+)\b/);
+  if (m) {
+    const l = (state.layers || [])[Number(m[1])];
+    return l ? { kind: 'layer', id: l.id } : null;
+  }
+  m = path.match(/^shear\.stirrups\.(\d+)\b/);
+  if (m) {
+    const st = ((state.shear || {}).stirrups || [])[Number(m[1])];
+    return st ? { kind: 'stirrup', id: st.id } : null;
+  }
+  if (path === 'shear.stirrups') return { kind: 'shear', id: '' };
+  return null;
+}
+
+/**
+ * Tallene bak en valideringsmelding, på engelsk: «Ø12 (L3) and Ø16 (L2) have 14.0 mm
+ * clear, EC2 8.2(2) needs 21.0 mm», «A_sw/s 0.524 < minimum 0.600 mm²/mm» osv.
+ *
+ * `CODE_MESSAGES` er generell («bars in a row are too close»), og `validate()` svarer
+ * på norsk — men MED tallene. For radkodene regnes tallene på nytt med de samme
+ * modellfunksjonene (`rowClearance`, som `rowSpacingIssues` i section.js); for
+ * bøylekodene leses de ut av modellens melding, fordi den er eneste kilde til
+ * s_l,max og s_t,max uten å regne d på nytt her. Finnes ikke tallene, er svaret tomt
+ * og meldingen er den generelle, som før.
+ */
+export function validationDetail(issue, state = {}) {
+  if (!issue) return '';
+  const msg = String(issue.message || '');
+  const nums = (re) => [...msg.matchAll(re)].map((x) => Number(x[1])).filter(Number.isFinite);
+  const t = issueTarget(issue, state);
+  switch (issue.code) {
+    case 'row_bars_too_close': {
+      const c = t && t.kind === 'layer' ? rowClearance(state, t.id) : null;
+      return c && c.worst ? clearanceText(c.worst, c.failing) : '';
+    }
+    case 'row_bars_outside_stirrup': {
+      const c = t && t.kind === 'layer' ? rowClearance(state, t.id) : null;
+      return c && c.outside ? `the outer ${barName(c.outside.bar)} is ${fmtNumber(c.outside.over, 1)} mm outside the stirrup's inner face` : '';
+    }
+    case 'asw_below_minimum': {
+      if (/N\/mm/.test(msg) && !/mm²/.test(msg)) {
+        const v = nums(/(\d+(?:\.\d+)?) N\/mm/g);
+        return v.length >= 2 ? `Σ A_sw/s·f_ywk = ${fmtNumber(v[0], 1)} N/mm, minimum 0.08·√f_ck·b_w = ${fmtNumber(v[1], 1)} N/mm (EC2 9.2.2(5))` : '';
+      }
+      const v = nums(/(\d+(?:\.\d+)?) mm²\/mm/g);
+      return v.length >= 2 ? `A_sw/s = ${fmtNumber(v[0], 3)} mm²/mm, minimum ${fmtNumber(v[1], 3)} mm²/mm (EC2 9.2.2(5))` : '';
+    }
+    case 'stirrup_spacing_exceeds_max':
+    case 'stirrup_row_spacing_ignored': {
+      const v = nums(/(\d+(?:\.\d+)?) mm/g);
+      return v.length >= 2 ? `s = ${fmtNumber(v[0], 0)} mm > s_l,max = 0.75·d = ${fmtNumber(v[1], 1)} mm (EC2 9.2.2(6))` : '';
+    }
+    case 'stirrup_fywk_too_high':
+    case 'stirrup_fywk_out_of_range': {
+      const v = nums(/f_ywk = (\d+(?:\.\d+)?) MPa/g);
+      if (!v.length) return '';
+      return issue.code === 'stirrup_fywk_too_high'
+        ? `f_ywk = ${fmtNumber(v[0], 0)} MPa > 600 MPa`
+        : `f_ywk = ${fmtNumber(v[0], 0)} MPa < 400 MPa`;
+    }
+    case 'stirrup_legs_too_close': {
+      const v = nums(/(-?\d+(?:\.\d+)?) mm/g);
+      const ys = nums(/y = (-?\d+(?:\.\d+)?)/g);
+      return v.length >= 2 && ys.length >= 2
+        ? `legs at y = ${fmtNumber(ys[0], 1)} and ${fmtNumber(ys[1], 1)} mm are ${fmtNumber(v[0], 1)} mm apart, need ≥ ${fmtNumber(v[1], 1)} mm — use fewer legs`
+        : '';
+    }
+    case 'stirrup_leg_without_bar': {
+      const ys = nums(/y = (-?\d+(?:\.\d+)?) mm/g);
+      const many = msg.match(/\((\d+) bein uten jern\)/);
+      return ys.length
+        ? `leg at y = ${fmtNumber(ys[0], 1)} mm wraps no bar${many ? ` (${many[1]} legs without a bar)` : ''} — use fewer legs or more bars`
+        : '';
+    }
+    case 'spacing_layer_in_beam': {
+      const v = nums(/(\d+(?:\.\d+)?) mm²\/m\b/g);
+      const w = nums(/(\d+(?:\.\d+)?) mm bred/g);
+      const n = msg.match(/(\d+) jern/);
+      return v.length && w.length
+        ? `counted per metre width: ${fmtNumber(v[0], 0)} mm²/m, but the beam is ${fmtNumber(w[0], 0)} mm wide — convert to ${n ? `${n[1]} bars` : 'n bars'}`
+        : '';
+    }
+    case 'stirrup_legs_spacing_exceeds_max': {
+      const v = nums(/(\d+(?:\.\d+)?) mm/g);
+      return v.length >= 2 ? `largest gap between legs ${fmtNumber(v[0], 1)} mm > s_t,max = ${fmtNumber(v[1], 1)} mm (EC2 9.2.2(8)) — add inner stirrups or links` : '';
+    }
+    default:
+      return '';
+  }
+}
+
+/** Lag-id og bøylerad-id → alvorlighet, for å markere radene i skjemaet. */
+export function issueFlags(issues = [], state = {}) {
+  const out = new Map();
+  for (const i of issues) {
+    const t = issueTarget(i, state);
+    if (!t || !t.id) continue;
+    const key = `${t.kind}:${t.id}`;
+    if (out.get(key) !== 'error') out.set(key, i.severity === 'error' ? 'error' : 'warning');
+  }
+  return out;
+}
+
+/**
+ * Eksemplene i `examples/` (v6, sak #102), med en tittel en ingeniør kjenner igjen.
+ * Filnavnene er kontrakten; innholdet kan endres uten at lista gjør det.
+ */
+// Alle fire avviker fra standardverdiene på samme måte (α_cc = 1,0 og stål med
+// fastning, `elasticplastic`); det skal stå i tittelen, ellers tror brukeren at
+// resultatet er det skjemaet gir for samme snitt. `v6-ui.test.mjs` sjekker tittelen
+// mot fila (mål og avvik), så den ikke blir stående hvis eksemplet endres.
+const EXAMPLE_DEVIATION = ' (α_cc = 1.0, steel with strain hardening)';
+export const EXAMPLE_FILES = Object.freeze([
+  { file: 'ex1-wide-beam-two-groups.json', title: `Wide beam 1000 × 350 — Ø16 + Ø12 in one row, outer + 2 inner stirrups${EXAMPLE_DEVIATION}` },
+  { file: 'ex2-beam-interleaved-and-link.json', title: `Beam 400 × 600 — Ø25 + Ø16 interleaved, stirrup + link${EXAMPLE_DEVIATION}` },
+  { file: 'ex3-mixed-fywk.json', title: `Beam 400 × 600 — two stirrup rows with different f_ywk${EXAMPLE_DEVIATION}` },
+  // Ex4 bærer MED VILJE én advarsel: én 2-bens bøyle over 1000 mm overskrider s_t,max
+  // (EC2 9.2.2(8)). Tittelen sier det, så ingen tror referansen er et ferdig snitt.
+  { file: 'ex4-reference-single-group.json', title: `Wide beam 1000 × 350 — reference: one bar group, one 2-leg stirrup (exceeds s_t,max)${EXAMPLE_DEVIATION}` },
+]);
+
+/**
+ * Adressen til en eksempelfil, RELATIV TIL MODULEN (`js/ui.js` → `../examples/`).
+ * Ikke `/examples/…`: på GitHub Pages ligger modulen under
+ * `/structural_tools/concrete_section_calculator/`, og en rotrelativ sti ville
+ * truffet en 404 der mens den virket på localhost.
+ */
+export function exampleUrl(file, base = import.meta.url) {
+  return new URL(`../examples/${encodeURIComponent(file)}`, base).href;
+}
+
+/** Kortform for grunnen en delt rad ikke kan følges (`rowLinkProblem`). */
+const ROW_PROBLEM_TEXT = Object.freeze({
+  row_with_dangling: 'no such layer',
+  row_with_cycle: 'loop',
+  row_with_other_edge: 'other edge',
+  row_with_prestress: 'prestressed layer',
+  row_with_mode_mismatch: 'a bar count and bars per metre cannot share a row',
+});
+
+/**
+ * Rekkefølgen i en rad i ord: «auto-interleaved 16-12-16-12-16-12-16» når raden
+ * fordeles automatisk, ellers «at c/c» — lest av jernene `barPositions` faktisk
+ * legger ut, venstre mot høyre, ikke av en regel skrevet av her.
+ */
+function rowPatternText(row, state) {
+  const g = barGeometry(state);
+  const opts = barPlacementOpts(state);
+  const bars = [];
+  for (const l of row.layers) for (const b of barPositions(l, g, opts) || []) bars.push(b);
+  bars.sort((a, b) => a.y - b.y);
+  const seq = bars.map((b) => fmtNumber(b.dia, 0)).join('-');
+  const allCc = row.layers.every((l) => Number(l.spacing) > 0);
+  const anyCc = row.layers.some((l) => Number(l.spacing) > 0);
+  const how = allCc ? 'at c/c' : anyCc ? 'auto + c/c' : 'auto-interleaved';
+  return `${how} ${seq}`;
 }
 
 /* ================================================================== *
@@ -444,7 +1208,7 @@ export function shearBadge(result) {
  * Vises UANSETT analyse: motoren fyller `shear` i alle tre analyseblokkene
  * (`engine.py`), og `shearGoverningCombo` leser gjennom `analysisBlock`.
  */
-export function shearPanel(result) {
+export function shearPanel(result, stirrups = []) {
   const combo = shearGoverningCombo(result);
   const sh = combo?.shear;
   if (!sh || !sh.evaluated) {
@@ -465,14 +1229,60 @@ export function shearPanel(result) {
     ['d (shear)', fmtLength(sh.d, 1), 'mm'],
     ['z = z<sub>factor</sub>·d', fmtLength(sh.z, 1), 'mm'],
     ['A<sub>sl</sub>', fmtArea(sh.Asl), 'mm²'],
-    ['A<sub>sw</sub>/s', asw(sh.asw_s), 'mm²/mm'],
+    // Blandet f_ywk: rå sum mot minimum er epler mot pærer. Da står den omregnede
+    // summen (`asw_s_equiv`, i laveste f_ywk) rett over minimumet, og den rå er merket.
+    ...(shearMixedFywk(sh) && sh.asw_s_equiv !== null && sh.asw_s_equiv !== undefined
+      ? [['Σ A<sub>sw</sub>/s <span class="text-slate-500">(mixed f<sub>ywk</sub>, not comparable)</span>', asw(sh.asw_s), 'mm²/mm'],
+        ['A<sub>sw</sub>/s,equiv <span class="text-slate-500">(in lowest f<sub>ywk</sub>)</span>', asw(sh.asw_s_equiv), 'mm²/mm']]
+      : [['A<sub>sw</sub>/s', asw(sh.asw_s), 'mm²/mm']]),
     ['A<sub>sw</sub>/s,min', asw(sh.asw_s_min), 'mm²/mm'],
-    ['A<sub>sw</sub>/s,required', asw(sh.asw_s_required), 'mm²/mm'],
+    [`A<sub>sw</sub>/s,required${shearMixedFywk(sh) ? ' (at the lowest f<sub>ywk</sub>)' : ''}`, asw(sh.asw_s_required), 'mm²/mm'],
     ['s<sub>l,max</sub>', fmtLength(sh.sl_max, 0), 'mm'],
     ['s<sub>t,max</sub>', fmtLength(sh.st_max, 0), 'mm'],
-  ]) + `<p class="text-[11px] text-slate-500 mt-1 leading-snug">V<sub>Rd,c</sub> is never added to ` +
+  ]) + shearRowsHtml(sh, stirrups) + `<p class="text-[11px] text-slate-500 mt-1 leading-snug">V<sub>Rd,c</sub> is never added to ` +
     `V<sub>Rd,s</sub> (EC2 6.2.3(2)) — the governing mode decides which one is V<sub>Rd</sub>. ` +
     `V<sub>Rd,c</sub> is reported either way: it is the number that says whether stirrups were needed at all.</p>`;
+}
+
+/**
+ * Bøyleradene i skjærpanelet (v6 §5): én linje per rad med bidraget til V_Rd,s, og
+ * detaljeringskontrollene radmodus gir (s_t, og minimumet i kraftform når f_ywk er
+ * blandet). TOM streng utenfor radmodus — et gammelt svar får panelet som før.
+ */
+export function shearRowsHtml(sh, stirrups = []) {
+  if (!shearRowsMode(sh)) return '';
+  const lines = shearRowLines(sh, stirrups);
+  // Kolonnene og cellene er `SHEAR_ROW_COLUMNS`/`shearRowCells` fra results.js —
+  // de samme rapporten bruker, så skjerm og papir viser like kolonner og like tall
+  // (også «counted»/«not counted»).
+  const rowsHtml = lines.map((l) => {
+    const off = l.status === 'not_counted';
+    const tone = off ? 'text-slate-500 line-through' : '';
+    const cells = shearRowCells(l).map((txt, k) => {
+      const col = SHEAR_ROW_COLUMNS[k];
+      if (col.key === 'status') {
+        const cls = l.status === 'counted' ? 'text-emerald-300' : off ? 'text-amber-300' : 'text-amber-200';
+        return `<td class="pl-2 ${cls}">${esc(txt)}</td>`;
+      }
+      if (col.key === 'id') return `<td class="py-0.5 text-slate-400">${esc(txt)}</td>`;
+      const struck = col.key === 'kind' ? '' : tone;
+      return `<td class="${col.num ? 'text-right ' : ''}${struck}">${esc(txt)}</td>`;
+    }).join('');
+    return `<tr class="border-b border-slate-800" data-shear-row="${esc(l.id)}">${cells}</tr>`;
+  }).join('');
+  const head = SHEAR_ROW_COLUMNS.map((c) => `<th class="font-medium${c.num ? ' text-right' : ''}${c.key === 'status' ? ' pl-2' : ''}">${c.html}</th>`).join('');
+  const checks = shearDetailingRows(sh).map((c) => {
+    const cls = c.ok === false ? 'text-rose-300' : c.ok === true ? 'text-emerald-300' : 'text-slate-400';
+    return `<div class="flex justify-between gap-2" data-shear-check="${c.key}"><span class="text-slate-400">${esc(c.label)}</span>` +
+      `<span class="num ${cls}">${fmtNumber(c.left, c.decimals)} / ${fmtNumber(c.right, c.decimals)} ${c.unit} · ${checkText(c.ok)}</span></div>`;
+  }).join('');
+  return `<div class="mt-2" data-role="shear-rows">
+    <div class="text-[11px] text-slate-400 mb-0.5">Stirrup rows — contribution to V<sub>Rd,s</sub></div>
+    <table class="w-full text-[11px] num">
+      <thead><tr class="text-slate-500 text-left border-b border-slate-700">${head}</tr></thead>
+      <tbody>${rowsHtml}</tbody></table>
+    <div class="text-[11px] mt-1 space-y-0.5">${checks}</div>
+  </div>`;
 }
 
 /* ================================================================== *
@@ -765,9 +1575,13 @@ function slsRowDerivation(row) {
       // snittet — uten lag-id-en ville de to sett like ut når de er ulike.
       ['σ<sub>s</sub> into eq. 7.9 — governing layer inside A<sub>c,eff</sub>',
         `${fmtStress(c.sigma_s, 2)} (${esc(c.sigma_s_layer)})`, 'MPa'],
-      ['ε<sub>sm</sub>−ε<sub>cm</sub> — EC2 lign. 7.9', `<b>${fmtNumber(c.eps_sm_eps_cm, 6)}</b> — governing: <b>${esc(c.eps_governing)}</b>`, ''],
-      ['s<sub>r,max</sub> [mm] — EC2 lign. 7.11', `<b>${fmtLength(c.sr_max, 2)}</b> — governing: <b>${esc(c.sr_max_branch)}</b>`, ''],
-      ['w<sub>k</sub> — EC2 lign. 7.8', fmtNumber(c.w_k, 4), 'mm'],
+      ['ε<sub>sm</sub>−ε<sub>cm</sub> — EC2 Eq. 7.9', `<b>${fmtNumber(c.eps_sm_eps_cm, 6)}</b> — governing: <b>${esc(c.eps_governing)}</b>`, ''],
+      ['s<sub>r,max</sub> [mm] — EC2 Eq. 7.11', `<b>${fmtLength(c.sr_max, 2)}</b> — governing: <b>${esc(c.sr_max_branch)}</b>`, ''],
+      // Delt platerad: hvilken jernavstand s grenen bygger på (antakelsen om fletting).
+      ...(crackSpacingNote(c)
+        ? [['s (bar spacing)', `${fmtLength(c.bar_spacing, 1)} <span class="text-slate-400">— ${esc(crackSpacingNote(c))}</span>`, 'mm']]
+        : []),
+      ['w<sub>k</sub> — EC2 Eq. 7.8', fmtNumber(c.w_k, 4), 'mm'],
       [
         'w<sub>max</sub>',
         c.w_max === null || c.w_max === undefined
@@ -958,14 +1772,24 @@ export function bottomBarStripHtml(result, opts) {
  * fordi det er det ene som havner i et attributt.
  */
 export function layerRowHtml(view) {
-  const { id, edge, label, dc, facts, open = false, editor = '' } = view;
+  const { id, edge, label, dc, facts, open = false, editor = '', rowTag = '', nested = false } = view;
   const eid = esc(id);
-  return `<div class="lrow bg-slate-800/40">
+  // DELT RAD (v6 §5): et lag som ligger i samme rad som et lag over seg, rykkes inn
+  // og får en koblingsstrek, så raden leses som ÉN rad med to grupper. Merket står
+  // INNE i radknappen — ingen ny tab-stopp (se tastaturmodellen over). Uten
+  // `rowTag`/`nested` er markupen tegn for tegn den gamle.
+  const lead = nested
+    ? `<span class="shrink-0 text-sky-400/80 -mr-1" aria-hidden="true" data-row-link="${eid}">↳</span>`
+    : '';
+  const tag = rowTag
+    ? `<span class="shrink-0 rounded border border-sky-700/60 bg-sky-950/40 px-1.5 text-[10px] text-sky-300" data-row-tag="${eid}">${rowTag}</span>`
+    : '';
+  return `<div class="lrow bg-slate-800/40${nested ? ' lrow-nested' : ''}">
     <div class="flex items-stretch">
-      <button type="button" class="lmain flex-1 min-w-0 flex items-center gap-3 px-3 py-2.5 text-[13px]"
+      <button type="button" class="lmain flex-1 min-w-0 flex items-center gap-3 ${nested ? 'pl-6 pr-3' : 'px-3'} py-2.5 text-[13px]"
               data-open="${eid}" aria-expanded="${open ? 'true' : 'false'}" title="Edit all fields">
-        <span class="w-6 shrink-0 text-slate-500 text-[11px]">${eid}</span>
-        <span class="min-w-[116px] num">${label}</span>
+        ${lead}<span class="w-6 shrink-0 text-slate-500 text-[11px]">${eid}</span>
+        <span class="min-w-[116px] num">${label}</span>${tag}
         <span class="text-slate-400 num">${dc}</span>
         <span class="text-slate-500 num hidden md:inline ml-3">${facts}</span>
         <span class="lcaret ml-auto pl-2 text-slate-500">${open ? '▾' : '✎'}</span>
@@ -1536,8 +2360,9 @@ export function createUI(deps) {
     if (!el) return;
     bindNumericInput(el, (value) => {
       if (value === null) {
-        // Uleselig eller utenfor området: legg tilbake det som gjelder.
-        el.value = fmtNumber(read(store.getState()));
+        // Uleselig eller utenfor området: legg tilbake det som gjelder — i SAMME
+        // format som `syncFields` (`put` → `fmtInput`), ikke «300.00» der feltet sto «300».
+        el.value = fmtInput(read(store.getState()), 3);
         return;
       }
       write(value);
@@ -2233,17 +3058,51 @@ export function createUI(deps) {
       return;
     }
 
-    host.innerHTML = s.layers.map((layer) => {
+    // DELTE RADER (v6 §5): lagene i en rad vises samlet, i radens rekkefølge, rett
+    // under radens første lag — ellers kunne et innrykket lag havne under et lag på
+    // den andre kanten og se ut som om det hørte til det. Uten delte rader er
+    // rekkefølgen `s.layers` som før.
+    const { rows: layerRowList, problems: rowProblems } = resolveRows(s.layers);
+    const rowOf = new Map();
+    for (const row of layerRowList) for (const l of row.layers) rowOf.set(l, row);
+    const ordered = [];
+    for (const layer of s.layers) {
+      const row = rowOf.get(layer);
+      if (row && row.layers.length > 1) {
+        if (row.layers[0] === layer) ordered.push(...row.layers);
+      } else ordered.push(layer);
+    }
+
+    host.innerHTML = ordered.map((layer) => {
       const area = layerArea(layer);
       const d = layerDepth(layer, sectionHeight(s), theta);
       const n = layerBarCount(layer);
+      const row = rowOf.get(layer);
+      const shared = !!row && row.layers.length > 1;
+      const ownCc = layer.mode !== 'spacing' && Number(layer.spacing) > 0;
       const label = layer.mode === 'spacing'
         ? `<b class="text-amber-300">Ø${fmtNumber(layer.dia, 1)}</b> c/c <b class="text-amber-300">${fmtNumber(layer.spacing, 0)}</b>`
         : `<b class="text-amber-300">${fmtNumber(layer.count, 0)}</b> × <b class="text-amber-300">Ø${fmtNumber(layer.dia, 1)}</b>`
+          + (ownCc ? ` <span class="text-slate-300">c/c ${fmtNumber(layer.spacing, 0)}</span>` : '')
+          + (ownCc && Number(layer.y_offset) ? ` <span class="text-slate-400">↔ ${fmtNumber(layer.y_offset, 0)}</span>` : '')
           + (isPrestressedLayer(layer)
             ? ` <span class="text-sky-300" title="Prestressed tendons">tendon σ<sub>p0</sub> ${fmtNumber(layer.prestress.sigma_p0, 0)}</span>`
             : '');
       const open = editing === layer.id;
+      const nested = shared && row.layers[0] !== layer;
+      let rowTag = '';
+      if (shared) {
+        rowTag = nested
+          ? `same row as ${esc(row.layers[0].id)}`
+          : `row with ${row.layers.slice(1).map((l) => esc(l.id)).join(', ')}`;
+      } else if (rowProblems.has(layer)) {
+        rowTag = `<span class="text-amber-300">row link ignored</span>`;
+      }
+      // Et platelag (per meter) i en bjelke (sluttrunden, punkt 1): arealet er per
+      // meter bredde, ikke bjelkens. Det skal synes i lista, ikke bare i en melding.
+      if (!isSlab && layer.mode === 'spacing') {
+        rowTag = `<span class="text-amber-300" title="Counted per metre of width, whatever the beam width is">per metre — not this beam's width</span>`;
+      }
       // Selve radformen ligger i `layerRowHtml` på modulnivå. Her bygges bare
       // tallene, og de bygges ÉN gang hver: `area`, `d` og `n` over er de
       // eneste kildene til A_s, d og antall jern i denne raden.
@@ -2251,11 +3110,16 @@ export function createUI(deps) {
         id: layer.id,
         edge: layer.edge,
         label,
+        // I en delt rad står `d` ved siden av `d_c` også på smal skjerm: at Ø16 og
+        // Ø12 i samme rad har ULIK d er hele poenget med å vise dem hver for seg.
         dc: `d<sub>c</sub> ${fmtNumber(layer.dc, 1)}` +
+          (shared ? ` · d ${fmtLength(d, 0)}` : '') +
           (isLocked(layer.id) ? ' <span title="Derived automatically (EC2 8.2 stacking)">🔒</span>' : ''),
-        facts: `A<sub>s</sub> ${fmtArea(area)} mm²${perMeter} · d ${fmtLength(d, 0)} mm · ${n} bars`,
+        facts: `A<sub>s</sub> ${fmtArea(area)} mm²${perMeter} · d ${fmtLength(d, 0)} mm · ${barsText(n)}`,
         open,
         editor: open ? rowEditor(layer, s) : '',
+        rowTag,
+        nested,
       });
     }).join('') + (s.layers.some(isPrestressedLayer) ? prestressStagePanel(s) : '');
 
@@ -2296,6 +3160,8 @@ export function createUI(deps) {
             </div>
           </div>
         </div>
+        ${perMetreNotice(layer, state)}
+        ${rowPlacementEditor(layer, state)}
         <div class="max-w-md">
           <span class="field-label">d<sub>c</sub> — edge to bar CENTRE [mm]</span>
           <div class="flex items-center gap-2">
@@ -2315,10 +3181,107 @@ export function createUI(deps) {
       <div class="text-[11px] text-slate-500 num md:text-right md:w-44 space-y-1">
         <div>Shorthand: <span class="font-mono text-slate-400">${esc(shorthandOf(layer))}</span></div>
         <div>A<sub>s</sub> ${fmtArea(layerArea(layer))} mm²${state.sectionType === 'slab' ? '/m' : ''}</div>
-        <div>${layerBarCount(layer)} bars drawn</div>
+        <div>${barsText(layerBarCount(layer))} drawn</div>
         <button type="button" class="chip mt-1" data-close="1">Close</button>
       </div>
     </div>`;
+  }
+
+  /**
+   * «Row» og «Placement» i radeditoren (v6 §5).
+   *
+   * ROW: egen rad, eller samme rad som et annet lag. Bare lag det FAKTISK går an å
+   * dele rad med tilbys — samme kant, samme regnemåte (antall/c-c), ikke spennlag,
+   * og ikke et lag som allerede peker (via andre) tilbake hit: da ville valget
+   * lukket en ring, og modellen ville kuttet den med en feilmelding. Et lag andre
+   * peker på, står som «Own row» og får en linje som sier hvem som deler den.
+   *
+   * PLACEMENT (bare bjelke, `bars`): Auto fordeler jernene mellom bøylebeina (og
+   * fletter dem med resten av raden); c/c legger dem med gitt senteravstand,
+   * sentrert, pluss en valgfri sideforskyvning. Bytte til c/c starter på den
+   * senteravstanden auto-plasseringen hadde, så jernene ikke hopper.
+   */
+  function rowPlacementEditor(layer, state) {
+    if (isPrestressedLayer(layer)) return '';
+    const id = esc(layer.id);
+    const layers = state.layers || [];
+    const reachesMe = (start) => {
+      const seen = new Set();
+      let cur = start;
+      while (cur && !seen.has(cur.id)) {
+        if (cur.id === layer.id) return true;
+        seen.add(cur.id);
+        cur = cur.row_with ? layers.find((l) => l.id === cur.row_with) : null;
+      }
+      return false;
+    };
+    const options = layers.filter((l) => l.id !== layer.id && l.edge === layer.edge
+      && (l.mode === 'spacing') === (layer.mode === 'spacing')
+      && !isPrestressedLayer(l) && !reachesMe(l));
+    const current = layer.row_with || '';
+    const known = options.some((l) => l.id === current);
+    const sharers = layers.filter((l) => l.row_with === layer.id).map((l) => esc(l.id));
+    const rowSelect = `<label class="block">
+        <span class="field-label">Row</span>
+        <select data-rowsel="${id}" class="w-full" aria-label="Row">
+          <option value="" ${current ? '' : 'selected'}>Own row</option>
+          ${options.map((l) => `<option value="${esc(l.id)}" ${l.id === current ? 'selected' : ''}>Same row as ${esc(l.id)} — ${esc(layerShortLabel(l))}</option>`).join('')}
+          ${current && !known ? `<option value="${esc(current)}" selected>Same row as ${esc(current)} (invalid)</option>` : ''}
+        </select>
+        ${sharers.length ? `<span class="text-[11px] text-slate-500">Shared with ${sharers.join(', ')}</span>` : ''}
+      </label>`;
+    if (layer.mode === 'spacing') {
+      return `<div class="grid grid-cols-2 gap-3 max-w-md">${rowSelect}
+        <p class="text-[11px] text-slate-500 self-end">A second layer in the same row is drawn shifted half a spacing; each keeps its own d<sub>c</sub>.</p></div>`;
+    }
+    const cc = Number(layer.spacing) > 0;
+    return `<div class="grid grid-cols-2 gap-3 max-w-md">
+        ${rowSelect}
+        <div>
+          <span class="field-label">Placement</span>
+          <div class="seg w-full" data-placeseg="${id}">
+            <button type="button" data-v="auto" data-on="${String(!cc)}" class="flex-1" title="Spread between the stirrup legs; interleaved with the rest of the row">Auto</button>
+            <button type="button" data-v="cc" data-on="${String(cc)}" class="flex-1" title="Bars at a given c/c, centred, with an optional sideways offset">c/c</button>
+          </div>
+        </div>
+        ${cc ? `<label><span class="field-label">c/c [mm]</span><input type="text" inputmode="text" data-rf="spacing" data-l="${id}" value="${fmtInput(layer.spacing, 1)}" aria-label="Bar spacing c/c"></label>
+        <label><span class="field-label">Offset from centre [mm]</span><input type="text" inputmode="text" data-rf="y_offset" data-l="${id}" value="${fmtInput(layer.y_offset || 0, 1)}" aria-label="Sideways offset"></label>` : ''}
+      </div>`;
+  }
+
+  /**
+   * Et platelag (`Ø c/c`, per meter) i en bjelke (sluttrunden, punkt 1): sier hva det
+   * regnes som, med tallene, og tilbyr én knapp som gjør det om til så mange jern som
+   * får plass. Lag fra før regnes som før til brukeren trykker.
+   */
+  function perMetreNotice(layer, state) {
+    if (layer.mode !== 'spacing' || state.sectionType === 'slab') return '';
+    const conv = spacingLayerToBars(layer, barGeometry(state), state);
+    const id = esc(layer.id);
+    return `<div class="max-w-md rounded border border-amber-700/60 bg-amber-950/30 px-2 py-1.5 text-[11px] text-amber-200" data-per-metre="${id}">
+        Counted per metre width: ${fmtArea(layerArea(layer))} mm²/m, but the beam is ${fmtNumber(sectionWidth(state), 0)} mm wide.
+        <button type="button" class="chip !text-[11px] ml-1" data-convert="${id}">Convert to ${barsText(conv.count)}</button>
+      </div>`;
+  }
+
+  /** «4Ø12» / «Ø12 c/c 200» — kort navn på et lag i en nedtrekksliste. */
+  function layerShortLabel(l) {
+    return l.mode === 'spacing'
+      ? `Ø${fmtNumber(l.dia, 0)} c/c ${fmtNumber(l.spacing, 0)}`
+      : `${fmtNumber(l.count, 0)}Ø${fmtNumber(l.dia, 0)}`;
+  }
+
+  /**
+   * Senteravstanden auto-plasseringen gir laget nå, rundet til 5 mm — startverdien
+   * når brukeren bytter til c/c, så jernene ikke flytter seg merkbart ved byttet.
+   * Ett jern har ingen senteravstand; da tilbys 200.
+   */
+  function currentPitch(layer, state) {
+    const pos = (barPositions(layer, barGeometry(state), barPlacementOpts(state)) || [])
+      .map((p) => p.y).sort((a, b) => a - b);
+    if (pos.length < 2) return 200;
+    const pitch = (pos[pos.length - 1] - pos[0]) / (pos.length - 1);
+    return Math.max(5, Math.round(pitch / 5) * 5);
   }
 
   /**
@@ -2459,9 +3422,57 @@ export function createUI(deps) {
         invalidate(); render();
       };
     });
+    // Row / Placement (v6 §5). Strukturelle endringer: omtegningen er poenget.
+    host.querySelectorAll('select[data-rowsel]').forEach((el) => {
+      el.onchange = () => {
+        store.updateLayer(el.dataset.rowsel, { row_with: el.value || undefined });
+        invalidate(); render();
+      };
+    });
+    host.querySelectorAll('[data-placeseg]').forEach((el) => {
+      for (const btn of Array.from(el.children)) {
+        btn.onclick = () => {
+          const id = el.dataset.placeseg;
+          const st = store.getState();
+          const layer = st.layers.find((l) => l.id === id);
+          if (!layer) return;
+          // `undefined`, ikke `null`/0: `normaliseRowFields` FJERNER da nøkkelen, og
+          // laget ser ut som et lag som aldri hadde c/c (samme payload som før).
+          store.updateLayer(id, btn.dataset.v === 'cc'
+            ? { spacing: currentPitch(layer, st) }
+            : { spacing: undefined, y_offset: undefined });
+          invalidate(); render();
+        };
+      }
+    });
+    host.querySelectorAll('input[data-rf]').forEach((el) => {
+      const field = el.dataset.rf;
+      bindNumericInput(el, (value) => {
+        if (value === null) { render(); return; }
+        setLayerValue(el.dataset.l, field, field === 'y_offset' && value === 0 ? undefined : value);
+      }, field === 'spacing' ? { min: 1 } : {});
+    });
+    host.querySelectorAll('[data-convert]').forEach((el) => {
+      el.onclick = () => {
+        const st = store.getState();
+        const layer = st.layers.find((l) => l.id === el.dataset.convert);
+        if (!layer) return;
+        store.updateLayer(layer.id, spacingLayerToBars(layer, barGeometry(st), st));
+        invalidate(); render();
+      };
+    });
     host.querySelectorAll('input[data-f]').forEach((el) => {
       bindNumericInput(el, (value) => {
         if (value === null) { render(); return; }
+        // En ny c/c i et platelag i en BJELKE er en c/c uten antall: den blir n jern
+        // som får plass (sluttrunden, punkt 1), ikke et nytt tall per meter.
+        const st = store.getState();
+        const layer = st.layers.find((l) => l.id === el.dataset.l);
+        if (el.dataset.f === 'spacing' && layer && layer.mode === 'spacing' && st.sectionType !== 'slab') {
+          store.updateLayer(layer.id, spacingLayerToBars({ ...layer, spacing: value }, barGeometry(st), st));
+          invalidate(); render();
+          return;
+        }
         setLayerValue(el.dataset.l, el.dataset.f, value);
       }, el.dataset.f === 'count' ? { min: 1, integer: true } : { min: 0.01 });
     });
@@ -2528,6 +3539,18 @@ export function createUI(deps) {
    * omtegningen hele poenget.
    */
   let stirrupEditInFlight = false;
+  /** Hva «Calculate as wide beam» gjorde (`wideBeamSummary`); står til den lukkes. */
+  let conversionNote = '';
+  /** Venter på svar om en parkert bjelke skal erstattes (inline, se `renderStirrups`). */
+  let confirmWideBeam = false;
+
+  function convertToWideBeam(overwrite) {
+    confirmWideBeam = false;
+    const res = store.convertSlabToWideBeam({ overwriteParkedBeam: overwrite });
+    conversionNote = res && res.converted ? wideBeamSummary(res) : '';
+    invalidate();
+    render();
+  }
 
   function renderStirrups() {
     const host = $('#stirrups');
@@ -2539,6 +3562,8 @@ export function createUI(deps) {
     // felle for den neste som skulle bruke den.
     const list = s.shear?.stirrups || [];
     const isSlab = s.sectionType === 'slab';
+    // Spørsmålet om å erstatte bjelka hører til plata; bytter brukeren type, er det borte.
+    if (!isSlab) confirmWideBeam = false;
 
     if (!list.length) {
       // Tom liste er IKKE et hull i skjemaet: den er signalet til motoren om å
@@ -2546,14 +3571,43 @@ export function createUI(deps) {
       // PERMANENT (§A1 i store.js) — teksten skal derfor ikke tilby en knapp
       // som ikke finnes, og heller ikke ligge under en bjelke som ennå ikke
       // har fått bøyler.
+      // «REGN SOM BRED BJELKE» (v6 §4) står HER, i plata sin skjærnote: det er
+      // nettopp her en som leter etter bøyler i en plate havner, og setningen over
+      // knappen sier hvorfor plata selv ikke har dem.
       host.innerHTML = isSlab
         ? `<div class="px-3 py-3 text-[12px] text-slate-500">Shear reinforcement is not designed for ` +
           `slabs in this version. EC2 6.2.3 and 9.2.2 are beam rules, and 9.3.2 does not allow shear ` +
           `reinforcement in slabs thinner than 200 mm. The shear capacity reported is V<sub>Rd,c</sub> ` +
-          `to EC2 6.2.2 — the concrete alone, per metre of slab width.</div>`
+          `to EC2 6.2.2 — the concrete alone, per metre of slab width.` +
+          `<div class="mt-2 flex flex-wrap items-center gap-2">` +
+          (confirmWideBeam
+            // INLINE spørsmål, ikke `confirm()`: en nettleserdialog blokkerer siden og
+            // kan ikke styles eller testes. Det spørres bare når en bjelke er parkert.
+            ? `<span class="text-[12px] text-amber-200">You already have a beam from before you switched to Slab. Replace it with the wide beam?</span>` +
+              `<button type="button" id="slab-to-beam-replace" class="px-2.5 py-1.5 rounded bg-amber-700 hover:bg-amber-600 border border-amber-600 text-xs text-white">Replace beam</button>` +
+              `<button type="button" id="slab-to-beam-cancel" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-xs text-slate-200">Keep the earlier beam (cancel)</button>`
+            : `<button type="button" id="slab-to-beam" class="px-2.5 py-1.5 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-xs text-slate-200" ` +
+              `title="Each Ø c/c layer becomes ceil(1000/c/c) bars in a 1000 mm wide beam, and an outer stirrup is added">Calculate as wide beam</button>` +
+              `<span class="text-[11px]">Need stirrups? Converts to a 1000 mm wide beam: each Ø c/c layer becomes ceil(1000 / c/c) bars ` +
+              `(rounded up, so the area never drops), shared rows are interleaved automatically, and one outer stirrup is added — ` +
+              `inner stirrups may be needed for s<sub>t</sub>. The slab is kept and comes back when you switch to Slab.</span>`) +
+          `</div></div>`
         : `<div class="px-3 py-3 text-[12px] text-slate-500">No stirrups. The shear capacity is then ` +
           `V<sub>Rd</sub> = V<sub>Rd,c</sub> — the concrete alone (EC2 6.2.1(4)), which is what a slab ` +
           `normally relies on. Press "+ Add stirrups" to add shear reinforcement.</div>`;
+      const toBeam = host.querySelector('#slab-to-beam');
+      if (toBeam) {
+        toBeam.onclick = () => {
+          // En parkert bjelke (fra før brukeren byttet til Slab) erstattes bare etter
+          // spørsmål — storen nekter ellers, så den ikke forsvinner i det stille.
+          if (store.hasParkedBeam()) { confirmWideBeam = true; render(); return; }
+          convertToWideBeam(false);
+        };
+      }
+      const replace = host.querySelector('#slab-to-beam-replace');
+      if (replace) replace.onclick = () => convertToWideBeam(true);
+      const keep = host.querySelector('#slab-to-beam-cancel');
+      if (keep) keep.onclick = () => { confirmWideBeam = false; render(); };
       return;
     }
 
@@ -2578,10 +3632,27 @@ export function createUI(deps) {
     // input-en: «legs» og «f_ywk» er lengre tekst enn «Ø» og «c/c», og delte
     // de linja med input-en ville de fire boksene likevel blitt ULIKE store
     // — bare grid-CELLA var lik, ikke input-en inni den.
-    host.innerHTML = list.map((st) => `<div class="px-3 py-2 text-[13px]">
+    // FLERE RADER (v6 §1.2/§5): hver rad har en TYPE — ytre bøyle (langs
+    // omkretsen), indre lukket bøyle eller enkeltbinder — i en egen nedtrekksliste
+    // over de fire tallfeltene. Med én rad er typen alltid «Outer», og lista står
+    // likevel: den er det første stedet en bruker ser at det går an å ha flere.
+    host.innerHTML = list.map((st, i) => {
+      const kind = stirrupKind(st, i);
+      const legsTitle = kind === 'link'
+        ? 'Number of single legs (links / S-hooks) crossing the shear plane.'
+        : kind === 'inner'
+          ? 'Legs of the closed inner stirrups — 2 per stirrup (4 = two inner stirrups).'
+          : 'Number of legs crossing the shear plane — all of them count in A_sw (EC2 6.2.3).';
+      return `<div class="px-3 py-2 text-[13px]" data-stirrup-row="${esc(st.id)}">
       <div class="flex items-start gap-2">
         <span class="w-6 pt-4 text-slate-500 text-[11px] shrink-0">${esc(st.id)}</span>
         <div class="grid grid-cols-4 gap-2 flex-1 min-w-0">
+          <label class="min-w-0 col-span-4">
+            <span class="field-label">Type</span>
+            <select data-skind="${esc(st.id)}" class="w-full" aria-label="Stirrup type">
+              ${STIRRUP_KINDS.map((k) => `<option value="${k}" ${k === kind ? 'selected' : ''}>${STIRRUP_KIND_OPTION[k]}</option>`).join('')}
+            </select>
+          </label>
           <label class="min-w-0">
             <span class="field-label">Ø</span>
             <span class="relative flex items-center">
@@ -2594,10 +3665,9 @@ export function createUI(deps) {
             <span class="field-label">c/c</span>
             <input type="text" inputmode="text" class="!w-full min-w-0" data-sf="spacing" data-s="${esc(st.id)}" value="${fmtInput(st.spacing, 1)}" aria-label="Stirrup spacing s [mm]">
           </label>
-          <label class="min-w-0"
-                 title="Number of legs crossing the shear plane — all of them count in A_sw (EC2 6.2.3).">
+          <label class="min-w-0" title="${legsTitle}">
             <span class="field-label">legs</span>
-            <input type="text" inputmode="numeric" class="!w-full min-w-0" data-sf="legs" data-s="${esc(st.id)}" value="${fmtInput(st.legs, 0)}" aria-label="Number of legs">
+            <input type="text" inputmode="numeric" class="!w-full min-w-0" data-sf="legs" data-s="${esc(st.id)}" data-kind="${kind}" value="${fmtInput(st.legs, 0)}" aria-label="Number of legs">
           </label>
           <label class="min-w-0">
             <span class="field-label">f<sub>ywk</sub></span>
@@ -2606,16 +3676,32 @@ export function createUI(deps) {
         </div>
       </div>
       <div class="flex items-center gap-2 mt-1 pl-8">
-        <span class="text-[11px] text-slate-500 num hidden md:inline">A<sub>sw</sub>/s ${fmtNumber(aswPerSpacing(st), 3)} mm²/mm</span>
+        ${STIRRUP_LEGS_HELP[kind] ? `<span class="text-[11px] text-slate-400" data-legs-help="${esc(st.id)}">${STIRRUP_LEGS_HELP[kind]}</span>` : ''}
+        <span class="text-[11px] text-slate-500 num hidden md:inline" data-asw="${esc(st.id)}">${aswText(st)}</span>
         <button type="button" class="ml-auto px-2 py-1 rounded hover:bg-rose-900/50 text-slate-400 hover:text-rose-300"
                 data-remove-stirrup="${esc(st.id)}" title="Remove stirrup row">✕</button>
       </div>
-    </div>`).join('');
+    </div>`;
+    }).join('');
 
     bindStirrupRows(host);
   }
 
   function bindStirrupRows(host) {
+    // Typen er en STRUKTURELL endring (figuren, overdekningen og minsteantallet bein
+    // følger den), så raden tegnes om — `stirrupEditInFlight` gjelder tallfeltene.
+    host.querySelectorAll('select[data-skind]').forEach((el) => {
+      el.onchange = () => {
+        const id = el.dataset.skind;
+        const st = (store.getState().shear?.stirrups || []).find((x) => x.id === id);
+        // Antallet bein følger typen etter ÉN regel (`legsForKind`, sluttrunden): før ble
+        // 4 bein stående som «4 bindere», og 3 bein som en lukket indre bøyle med odde
+        // antall bein — en rad `validate()` straks avviste.
+        const patch = { kind: el.value, legs: legsForKind(el.value, st?.legs) };
+        store.updateStirrup(id, patch);
+        invalidate(); render();
+      };
+    });
     host.querySelectorAll('[data-remove-stirrup]').forEach((el) => {
       el.onclick = () => { store.removeStirrup(el.dataset.removeStirrup); invalidate(); render(); };
     });
@@ -2624,20 +3710,32 @@ export function createUI(deps) {
       // `legs` er et ANTALL (heltall, minst 2 — en bøyle har to ben). `dia` og
       // `spacing` avvises under 1 mm: `aswPerSpacing` deler på `spacing`, og
       // en null der ville gitt et uendelig A_sw/s som ingen validering fanger.
-      // `fywk` har ingen øvre grense her — valideringen krever bare at alle
-      // rader er enige.
-      const rules = field === 'legs' ? { min: 2, integer: true } : { min: 1 };
+      // `fywk` har ingen øvre grense her. Radene kan ha ULIK f_ywk (v6 §3.2):
+      // motoren regner hver rad med sin egen f_ywd.
+      // En binder (`link`) kan ha ETT bein; lukkede bøyler minst to (v6 §1.2).
+      // At en indre bøyle skal ha et PARTALL, sier valideringen — feltet godtar
+      // tallet, så brukeren ser meldingen i stedet for at tastetrykket forsvinner.
+      const rules = field === 'legs'
+        ? { min: el.dataset.kind === 'link' ? 1 : 2, integer: true }
+        : { min: 1 };
       bindNumericInput(el, (value) => {
         if (value === null) { render(); return; }
         store.updateStirrup(el.dataset.s, { [field]: value });
         // Feltet normaliseres PÅ STEDET, og raden bygges IKKE om — se
         // `stirrupEditInFlight`. Resten av sida (tegning, validering,
         // bunnlinje) skal derimot oppdateres, derfor et fullt `render()`.
-        el.value = fmtNumber(value, field === 'legs' ? 0 : 1);
+        // `fmtInput`, som når raden bygges: `fmtNumber(…, 1)` ga «10.0» etter
+        // redigering og «10» etter neste omtegning — samme tall, to utseender.
+        el.value = fmtInput(value, field === 'legs' ? 0 : 1);
         stirrupEditInFlight = true;
         invalidate();
         render();
         stirrupEditInFlight = false;
+        // Raden bygges ikke om (se over), så A_sw/s i raden må oppdateres her —
+        // ellers sto den på verdien fra før redigeringen.
+        const row = (store.getState().shear?.stirrups || []).find((x) => x.id === el.dataset.s);
+        const asw = host.querySelector(`[data-asw="${CSS.escape(el.dataset.s)}"]`);
+        if (row && asw) asw.innerHTML = aswText(row);
       }, rules);
     });
   }
@@ -2646,14 +3744,26 @@ export function createUI(deps) {
     const add = $('#add-stirrup');
     if (!add) return;
     add.onclick = () => {
-      // BARE NAAR LISTA ER TOM. `python/engine.py:617-625` summerer alle rader
-      // som PARALLELLE boeylesett, mens `section-draw.js` bare tegner rad 0 og
-      // `stirrupCoverDia` tar den groveste blant radene. To rader
-      // ga derfor maalt 2,7x kapasiteten uten at figuren endret seg med en
-      // eneste piksel. Lista forblir en LISTE i modellen — veikartet lover
-      // flere soner — men UI-et tilbyr én rad til den stoetten er reell.
-      if ((store.getState().shear?.stirrups || []).length > 0) return;
-      store.addStirrup();
+      // FLERE RADER (v6 §1.2). Sperra som stoppet rad nr. 2 er borte: motoren summerer
+      // radene med egen f_ywd, figuren tegner dem alle (`stirrupLegPositions`), og
+      // overdekningen leser de lukkede radene (`stirrupCoverDia`).
+      //
+      // Første rad er den ytre bøylen. En rad som legges TIL er en indre bøyle med
+      // 2 bein, med SAMME Ø, c/c og f_ywk som den ytre — det vanlige i en bred bjelke,
+      // og det som gir en rad som teller i V_Rd,s fra første stund (samme c/c som en
+      // rad som holder s_l,max). Storen setter `kind: 'inner'` selv.
+      const list = store.getState().shear?.stirrups || [];
+      if (!list.length) {
+        store.addStirrup();
+      } else {
+        const outerAt = list.findIndex((st, i) => stirrupKind(st, i) === 'outer');
+        const ref = list[outerAt >= 0 ? outerAt : 0];
+        // f_ywk kopieres bare når den er innenfor 400–600 MPa (sluttrunden): en ny rad
+        // skal ikke arve en feil. Ellers velger `createStirrup` (stålets f_yk eller 500).
+        const f = Number(ref.fywk);
+        const fywk = f >= 400 && f <= 600 ? { fywk: f } : {};
+        store.addStirrup({ dia: ref.dia, spacing: ref.spacing, ...fywk, legs: 2 });
+      }
       invalidate();
       render();
     };
@@ -2666,21 +3776,23 @@ export function createUI(deps) {
   function addFromShorthand() {
     const field = $('#sh-input');
     if (!field) return;
-    const parsed = parseShorthand(field.value, store.getState());
-    if (!parsed) {
+    const state = store.getState();
+    const parsed = parseShorthand(field.value, state);
+    const plan = planShorthand(parsed, state);
+    // Det forhåndsvisningen viser i rødt, legges ikke inn: «Add» og forhåndsvisningen
+    // er samme plan (`planShorthand` → `applyShorthand`), så de kan ikke være uenige.
+    if (!plan || plan.errors.length) {
       field.classList.add('!border-rose-500');
       setTimeout(() => field.classList.remove('!border-rose-500'), 800);
+      const prev = $('#sh-preview');
+      if (prev && plan) prev.innerHTML = shorthandPreview(parsed, state);
       return;
     }
-    const { dcGiven, dc, ...values } = parsed;
-    const layer = store.addLayer(values);
-    // `store.addLayer` stabler ALLTID det nye laget med `dc_auto: true`
-    // (§3.4) — skrev brukeren en egen `d_c` i korthånden, må den ettersendes
-    // som en eksplisitt `updateLayer`, for DET er handlingen som låser laget
-    // (§3.1: «brukeren skriver en verdi i d_c-feltet»).
-    if (dcGiven) store.updateLayer(layer.id, { dc });
+    applyShorthand(store, plan.parsed);
     shHistory.push(field.value);
     field.value = '';
+    const prev = $('#sh-preview');
+    if (prev) prev.innerHTML = '';
     invalidate();
     render();
     field.focus();
@@ -2738,18 +3850,30 @@ export function createUI(deps) {
   }
 
   function setupShorthand() {
+    // «? all shorthand» i hintlinja ER en knapp (sluttrunden): før var den bare tekst,
+    // og et klikk gjorde ingenting. Delegert på `document`, fordi hintlinja bygges med
+    // `innerHTML` ved hver opptegning.
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest?.('[data-sh-help]')) return;
+      $('#help')?.classList.remove('hidden');
+      $('#help-shorthand')?.scrollIntoView?.({ block: 'nearest' });
+    });
     const field = $('#sh-input');
     if (!field) return;
     field.addEventListener('input', () => {
       const prev = $('#sh-preview');
       if (!prev) return;
-      if (!field.value.trim()) { prev.innerHTML = ''; return; }
-      const p = parseShorthand(field.value, store.getState());
-      prev.innerHTML = p
-        ? `→ ${p.mode === 'bars' ? `${p.count} × Ø${p.dia}` : `Ø${p.dia} c/c ${fmtNumber(p.spacing, 0)}`} · ` +
-          `${p.edge === 'bottom' ? 'Bottom' : 'Top'} · d<sub>c</sub> ${fmtNumber(p.dc, 1)}${p.dcGiven ? '' : ' (derived 🔒)'} · ` +
-          `A<sub>s</sub> ${fmtArea(layerArea(p))} mm²`
-        : `<span class="text-rose-400">Can’t parse this line. Use the examples, or press "+ New layer" and fill in the fields.</span>`;
+      // `?` i feltet åpner hjelpen: hurtigtasten er av mens man skriver i et felt,
+      // og det er nettopp her man trenger grammatikken.
+      if (field.value.trim() === '?') {
+        field.value = '';
+        $('#help')?.classList.remove('hidden');
+      }
+      if (!field.value.trim()) { prev.innerHTML = ''; field.classList.remove('!border-rose-500'); return; }
+      // `shorthandPreview` på modulnivå: ren, og testbar uten DOM (v6 §5).
+      prev.innerHTML = shorthandPreview(parseShorthand(field.value, store.getState()), store.getState());
+      // Rød kant så lenge linja ikke kan legges inn — samme dom som «Add».
+      field.classList.toggle('!border-rose-500', /text-rose-400/.test(prev.innerHTML));
     });
     field.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); addFromShorthand(); }
@@ -3079,7 +4203,17 @@ export function createUI(deps) {
    *        kaster aldri
    */
   function applyDocument({ state, notes }) {
-    if (state) store.replaceState(state);
+    if (state) {
+      store.replaceState(state);
+      // ALDRI et gammelt svar ved siden av et nytt snitt (sluttrunden): `replaceState`
+      // nuller resultatet, men en kjøring som var i gang da fila/eksemplet kom, kan
+      // lande etterpå — `main.js` forkaster den. `invalidate()` her i tillegg, så
+      // stien har ett sted som sier det.
+      invalidate();
+      conversionNote = '';
+      confirmWideBeam = false;
+      editing = null;
+    }
     renderDocNotes(notes);
     // §2.6: en innlastet fil med θ = 30° skal ikke skjule nettopp det som gjør
     // den fila spesiell. Kalles FØR `render()`, så den første opptegningen
@@ -3105,9 +4239,48 @@ export function createUI(deps) {
     applyDocument(fromDocument(parsed));
   }
 
+  async function loadExample(file) {
+    const msg = $('#doc-examples-msg');
+    if (msg) msg.textContent = '';
+    // Egen melding for at fila ikke kunne HENTES: «document not recognised» sa at
+    // fila var feil, når det var nettet (eller en 404) som sviktet.
+    const fail = (why) => { if (msg) msg.textContent = `Could not load the example “${file}”: ${why}. Nothing was changed.`; };
+    let res;
+    try {
+      res = await fetch(exampleUrl(file));
+    } catch {
+      fail('no connection to the server');
+      return;
+    }
+    if (!res.ok) {
+      fail(res.status === 404 ? 'file not found (404)' : `server answered ${res.status}`);
+      return;
+    }
+    let parsed;
+    try {
+      parsed = await res.json();
+    } catch {
+      renderDocNotes([{ code: 'document_not_recognised', severity: 'error', field: file }]);
+      return;
+    }
+    applyDocument(fromDocument(parsed));
+  }
+
   function setupDocIO() {
     const save = $('#doc-save-json');
     if (save) save.onclick = saveJson;
+    const examples = $('#doc-examples');
+    if (examples) {
+      examples.insertAdjacentHTML('beforeend', EXAMPLE_FILES
+        .map((e) => `<option value="${esc(e.file)}">${esc(e.title)}</option>`).join(''));
+      examples.addEventListener('change', () => {
+        const file = examples.value;
+        // Tilbake til «Examples…» med en gang: lista er en handling, ikke en tilstand —
+        // står den på et eksempel etter at brukeren har endret alt, lyver den.
+        examples.value = '';
+        if (file) loadExample(file);
+      });
+    }
     const load = $('#doc-load-json');
     const input = $('#doc-load-input');
     if (load && input) {
@@ -3349,7 +4522,8 @@ export function createUI(deps) {
   function renderValidation() {
     const host = $('#validation');
     if (!host) return;
-    const issues = validate(store.getState());
+    const s = store.getState();
+    const issues = validate(s);
     if (!issues.length) { host.innerHTML = ''; return; }
     host.innerHTML = issues.map((i) => {
       const isError = i.severity === 'error';
@@ -3359,8 +4533,66 @@ export function createUI(deps) {
       // bare reserven for en kode ingen har oversatt ennå.
       return `<div class="flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px] ${
         isError ? 'border-rose-600/50 bg-rose-950/30 text-rose-200' : 'border-amber-600/50 bg-amber-950/30 text-amber-200'
-      }"><span>${isError ? '✕' : '⚠'}</span><span>${esc(messageForCode(i.code, i.message))}</span></div>`;
+      }"><span>${isError ? '✕' : '⚠'}</span><span>${esc(messageForCode(i.code, i.message))}${
+        detailHtml(i, s)}${gotoHtml(i, s)}</span></div>`;
     }).join('');
+  }
+
+  /** «— Ø12 (L3) and Ø16 (L2) have 14.0 mm clear …» etter den generelle teksten. */
+  function detailHtml(i, s) {
+    const d = validationDetail(i, s);
+    return d ? ` <span class="opacity-90">— ${esc(d)}.</span>` : '';
+  }
+
+  /**
+   * Lenke til laget/bøyleraden meldingen gjelder (rull dit og blink). Uten mål:
+   * `validationWhere` som før.
+   */
+  function gotoHtml(i, s) {
+    const t = issueTarget(i, s);
+    if (!t) return validationWhere(i, s);
+    const text = t.kind === 'layer' ? `layer ${t.id}` : t.kind === 'stirrup' ? `stirrup row ${t.id}` : 'stirrups';
+    return ` <button type="button" class="underline decoration-dotted underline-offset-2 hover:text-white" `
+      + `data-goto-kind="${t.kind}" data-goto-id="${esc(t.id)}" title="Show it in the form">(${esc(text)} ↗)</button>`;
+  }
+
+  /** Elementet i skjemaet et mål peker på. */
+  function targetElement(kind, id) {
+    if (kind === 'layer') return document.querySelector(`[data-open="${CSS.escape(id)}"]`)?.closest('.lrow') || null;
+    if (kind === 'stirrup') return document.querySelector(`[data-stirrup-row="${CSS.escape(id)}"]`);
+    if (kind === 'shear') return $('#stirrups');
+    return null;
+  }
+
+  /**
+   * Markerer radene meldingene gjelder (rød/gul ramme), på DOM-en som står — så det
+   * virker også mens en bøylerad redigeres og ikke bygges om (`stirrupEditInFlight`).
+   */
+  function markIssueRows(s) {
+    const flags = issueFlags(validate(s), s);
+    for (const el of $$('[data-issue]')) { el.removeAttribute('data-issue'); el.classList.remove('issue-error', 'issue-warning'); }
+    for (const [key, sev] of flags) {
+      const at = key.indexOf(':');
+      const el = targetElement(key.slice(0, at), key.slice(at + 1));
+      if (!el) continue;
+      el.setAttribute('data-issue', sev);
+      el.classList.add(sev === 'error' ? 'issue-error' : 'issue-warning');
+    }
+  }
+
+  function setupValidationLinks() {
+    document.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('[data-goto-kind]');
+      if (!btn) return;
+      const { gotoKind: kind, gotoId: id } = btn.dataset;
+      // Bøylene ligger i en sammenfoldbar boks; den må være åpen for å kunne vises.
+      if (kind !== 'layer') { const box = $('#adv-shear'); if (box) box.open = true; }
+      const el = targetElement(kind, id);
+      if (!el) return;
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      el.classList.add('issue-flash');
+      setTimeout(() => el.classList.remove('issue-flash'), 1600);
+    });
   }
 
   /**
@@ -3502,7 +4734,7 @@ export function createUI(deps) {
 
           <div class="rounded-lg border border-slate-700 bg-slate-900/50 p-3">
             <div class="text-xs text-slate-400 mb-2">Strain and stress per reinforcement layer</div>
-            ${layerTable(bending, mats)}
+            ${layerTable(bending, mats, s)}
           </div>
 
           ${slsSection(result)}
@@ -3539,10 +4771,14 @@ export function createUI(deps) {
             ['A<sub>s,max</sub>', fmtArea(props.As_max), 'mm²'],
             ['N<sub>min</sub> … N<sub>max</sub>', `${fmtNumber(toNum(props.n_min) / 1e3, 0)} … ${fmtNumber(toNum(props.n_max) / 1e3, 0)}`, 'kN'],
           ])}
-          ${shearPanel(result)}
+          ${shearPanel(result, s.shear?.stirrups || [])}
           <div class="rounded-lg border border-slate-700 bg-slate-900/50 p-3">
             <div class="text-xs text-slate-400 mb-1.5">Checks</div>
-            ${checkRows(result.checks).map((r) => `<div class="flex items-start gap-2 py-1">
+            ${(() => {
+              // s_t-linja også for én bøylerad (sluttrunden): se `checksWithSingleRowSt`.
+              const v = checksWithSingleRowSt(result.checks, singleRowStCheck(s, resultStMax(result)));
+              return checkRows(v.checks, { ...linkShareCheckLabels(result), ...v.labels });
+            })().map((r) => `<div class="flex items-start gap-2 py-1">
               <span class="${r.ok === true ? 'text-emerald-400' : r.ok === false ? 'text-rose-400' : 'text-slate-500'} mt-px">${r.ok === true ? '✓' : r.ok === false ? '✕' : '–'}</span>
               <span class="text-slate-200">${esc(r.label)}</span>
               <span class="text-slate-500 ml-auto num">${esc(r.text)}</span></div>`).join('')}
@@ -3613,8 +4849,23 @@ export function createUI(deps) {
     });
   }
 
-  function layerTable(bending, mats) {
+  function layerTable(bending, mats, state = {}) {
     const layers = Array.isArray(bending.layers) ? bending.layers : [];
+    // DELTE RADER (v6 §5): et lag som deler rad merkes med raden og sin egen `d`,
+    // så Ø16 og Ø12 i samme rad leses som to grupper med ULIK d. Et lag alene får
+    // cellen som før.
+    const stLayers = state.layers || [];
+    const theta = activeComboTheta(state);
+    // «same row as L1», ikke «row L2»: radens id er id-en til dens FØRSTE lag, så
+    // det første laget sto som «L2 row L2» — en tautologi som ikke sa hvem det delte med.
+    const rowNote = (id) => {
+      const layer = stLayers.find((l) => l.id === id);
+      if (!layer || !sharedRowId(layer, stLayers)) return '';
+      const row = layerRows(stLayers).find((r) => r.layers.some((l) => l.id === id));
+      const others = row.layers.filter((l) => l.id !== id).map((l) => l.id);
+      const d = layerDepth(layer, sectionHeight(state), theta);
+      return ` <span class="text-sky-300 text-[10px]">same row as ${esc(others.join(', '))} · d ${fmtLength(d, 0)}</span>`;
+    };
     if (!layers.length) return `<p class="text-[12px] text-slate-500">${DASH}</p>`;
     const fyd = toNum(mats.fyd);
     return `<table class="w-full text-[12px] num">
@@ -3629,7 +4880,7 @@ export function createUI(deps) {
         const ratio = l.prestressed ? toNum(l.utilisation) : (sigma !== null && fyd ? sigma / fyd : null);
         const comp = l.prestressed ? (sigma !== null && sigma < 0) : l.compression;
         return `<tr class="border-b border-slate-800">
-          <td class="py-1 text-amber-300">${esc(l.id)}${l.prestressed ? ' <span class="text-sky-300">tendon</span>' : ''}</td>
+          <td class="py-1 text-amber-300">${esc(l.id)}${l.prestressed ? ' <span class="text-sky-300">tendon</span>' : ''}${rowNote(l.id)}</td>
           <td>${fmtLength(l.z, 0)} mm</td>
           <td>${fmtStrainPermille(l.prestressed ? l.eps_total : l.eps)} ‰${l.prestressed ? ' (ε+ε₀)' : ''}</td>
           <td>${fmtStress(l.sigma)} MPa</td>
@@ -3693,7 +4944,7 @@ export function createUI(deps) {
         <div class="svg-fit">${nmDomainSvg(dom, { width: 620, unit: 'px', theme: 'dark' })}</div>
         <p class="text-[11px] text-slate-500 mt-1 num">
           η is the VERTICAL utilisation M<sub>Ed</sub>/M<sub>Rd</sub>(N<sub>Ed</sub>) — the same figure in all three analyses.
-          ${esc(RADIAL_UTILISATION_LABEL)} = ${fmtRatio(rad.eta, 2)}.
+          ${esc(RADIAL_UTILISATION_LABEL)} = ${fmtRatio(rad.eta, 3)}.
         </p></div>`;
     }
     return '';
@@ -3885,7 +5136,43 @@ export function createUI(deps) {
    * Markørposisjonen følger med: å komme tilbake til feltet med markøren
    * plutselig i posisjon 0 er en halv rettelse.
    */
+  /**
+   * DET TAPTE FØRSTE KLIKKET (✕ på et lag rett etter å ha skrevet i f_ywk,
+   * «Calculate» rett etter å ha slettet et lag).
+   *
+   * ÅRSAK: et klikk er `mousedown` + `mouseup` på SAMME element. `mousedown` på
+   * knappen flytter fokus, feltet får `blur`, `blur` lagrer verdien og kaller
+   * `render()` — og `render()` bygger radlistene på nytt med `innerHTML`. Knappen
+   * brukeren holder nede, er da byttet ut med en ny; `mouseup` lander på den nye,
+   * og nettleseren sender aldri `click`.
+   *
+   * RETTING: mens en knapp holdes nede, venter omtegningen til knappen er sluppet og
+   * klikket er levert (`setTimeout(0)` etter `pointerup` kommer etter `click`).
+   * Bare for knapper/lenker: et dra i figuren eller CAD-editoren skal fortsatt tegne
+   * om underveis.
+   */
+  let pointerHeld = false;
+  let renderPending = false;
+  function setupDeferredRender() {
+    const PRESSABLE = 'button, a[href], [role="button"], summary';
+    document.addEventListener('pointerdown', (e) => {
+      pointerHeld = !!(e.button === 0 && e.target?.closest?.(PRESSABLE));
+    }, true);
+    const release = () => {
+      if (!pointerHeld) return;
+      pointerHeld = false;
+      setTimeout(() => {
+        if (renderPending && !pointerHeld) { renderPending = false; render(); }
+      }, 0);
+    };
+    document.addEventListener('pointerup', release, true);
+    document.addEventListener('pointercancel', release, true);
+    window.addEventListener('blur', release);
+  }
+
   function render() {
+    if (pointerHeld) { renderPending = true; return; }
+    renderPending = false;
     const before = document.activeElement;
     const address = focusAddress(before);
     const caret = before && typeof before.selectionStart === 'number'
@@ -3920,6 +5207,8 @@ export function createUI(deps) {
       // laget (§3.4) og er fortsatt gyldig. Resultatet gjelder derimot et
       // annet tverrsnitt.
       invalidate();
+      // Kvitteringen for «Calculate as wide beam» gjelder snittet den ble laget for.
+      conversionNote = '';
       editing = null;
       render();
     });
@@ -4063,6 +5352,16 @@ export function createUI(deps) {
 
     renderLayers();
     renderStirrups();
+    const conv = $('#convert-note');
+    if (conv) {
+      conv.innerHTML = conversionNote
+        ? `<div class="flex items-start gap-2 rounded-lg border border-sky-600/50 bg-sky-950/30 px-3 py-2">`
+          + `<span class="flex-1">${esc(conversionNote)}</span>`
+          + `<button type="button" id="convert-note-close" class="text-slate-400 hover:text-white" title="Dismiss">✕</button></div>`
+        : '';
+      const x = conv.querySelector('#convert-note-close');
+      if (x) x.onclick = () => { conversionNote = ''; render(); };
+    }
     renderCombos();
 
     const shearSum = $('#shear-summary');
@@ -4080,23 +5379,30 @@ export function createUI(deps) {
       // en plate, det ville påstått at trykkstavvinkelen betydde noe den ikke gjør.
       const strut = `θ ${fmtNumber(s.shear.strut_angle_deg, 1)}° · ` +
         `z ${fmtNumber(s.shear.z_factor, 2)}·d`;
+      // Antall bein (v6 §5) står med når det er mer enn én rad: Σ A_sw/s alene sier
+      // ikke om 2,36 mm²/mm er tre Ø10-bøyler eller én Ø16.
+      // Bein fra rader med ULIK c/c summeres ikke stille (`stirrupLegsText`).
       shearSum.innerHTML = list.length
         ? `${list.length} row${list.length === 1 ? '' : 's'} · ΣA<sub>sw</sub>/s ` +
-          `${fmtNumber(totalAswPerSpacing(list), 3)} mm²/mm · ${strut}`
+          `${fmtNumber(totalAswPerSpacing(list), 3)} mm²/mm` +
+          (list.length > 1 ? ` · ${stirrupLegsText(list)}` : '') + ` · ${strut}`
         : s.sectionType === 'slab'
           ? `V<sub>Rd</sub> = V<sub>Rd,c</sub> · no shear reinforcement (slab)`
           : `No stirrups · V<sub>Rd</sub> = V<sub>Rd,c</sub> · ${strut}`;
     }
-    // Knappen er en no-op når raden allerede finnes (se `setupShear`), og
-    // hintlinja forklarer noe brukeren ennå ikke har å se på — begge hører
-    // til FØR raden finnes, ikke etter. `render()` kjører på hver endring
+    // Hintlinja forklarer noe brukeren ennå ikke har å se på — den hører til FØR
+    // raden finnes, ikke etter. `render()` kjører på hver endring
     // (også fjerning av raden), så synligheten må settes her, ikke bare ved
     // oppstart. En plate skal ALDRI se knappen eller hintet: den får aldri
     // bøyler (§A1 i store.js), og knappen ville uansett vært en no-op.
     const hasStirrups = (s.shear?.stirrups || []).length > 0;
     const isSlabSection = s.sectionType === 'slab';
     const addStirrupBtn = $('#add-stirrup');
-    if (addStirrupBtn) addStirrupBtn.classList.toggle('hidden', hasStirrups || isSlabSection);
+    // v6: knappen står også når det finnes rader — den legger nå til en indre bøyle.
+    if (addStirrupBtn) {
+      addStirrupBtn.classList.toggle('hidden', isSlabSection);
+      addStirrupBtn.textContent = hasStirrups ? '+ Add inner stirrup / link' : '+ Add stirrups';
+    }
     const shearHint = $('#shear-hint');
     if (shearHint) {
       shearHint.classList.toggle('hidden', hasStirrups || isSlabSection);
@@ -4146,11 +5452,13 @@ export function createUI(deps) {
       // `stackedDc`, ikke `suggestedDc`: hjelpeteksten skal vise hva EC2 8.2
       // faktisk gir NESTE lag på kanten (§2.2), ikke bare tallet for et lag
       // uten nabo.
+      // ÉN kort linje (to eksempler og veien til resten); hele grammatikken står i
+      // `?`-hjelpen, som bygges fra `SHORTHAND_HELP`.
       shHint.innerHTML = s.sectionType === 'slab'
-        ? `<span class="font-mono text-slate-400">Ø12 c113 b 31</span> · <span class="font-mono text-slate-400">Ø10/150 t</span> · ` +
-          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 12), 1)} mm (next in the EC2 8.2 stack) 🔒`
-        : `<span class="font-mono text-slate-400">3Ø20 b 50</span> · <span class="font-mono text-slate-400">2x25 t</span> · ` +
-          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 20), 1)} mm (next in the EC2 8.2 stack) 🔒`;
+        ? `<span class="font-mono text-slate-400">Ø12 c150 b</span> · <span class="font-mono text-slate-400">+ Ø10 c150 b</span> same row · ` +
+          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 12), 1)} mm 🔒 · <button type="button" data-sh-help class="underline decoration-dotted hover:text-sky-300" title="Show the whole shorthand"><kbd>?</kbd> all shorthand</button>`
+        : `<span class="font-mono text-slate-400">4Ø16 b</span> · <span class="font-mono text-slate-400">+ 3Ø12 b</span> same row · ` +
+          `d<sub>c</sub> omitted = ${fmtNumber(stackedDc(s, 'bottom', 20), 1)} mm 🔒 · <button type="button" data-sh-help class="underline decoration-dotted hover:text-sky-300" title="Show the whole shorthand"><kbd>?</kbd> all shorthand</button>`;
     }
 
     const loadSum = $('#load-summary');
@@ -4173,6 +5481,7 @@ export function createUI(deps) {
     // boks bare fordi de ble lagt inn utenom UI-et.
     openBoxes(boxesAlwaysOpen(s));
     renderValidation();
+    markIssueRows(s);
     renderResult();
     renderBottomBar();
     renderButtons();
@@ -4441,6 +5750,11 @@ export function createUI(deps) {
    * dokumentasjonen ingen test leser, med mindre den er avledet.
    */
   function renderHelp() {
+    const sh = $('#help-shorthand');
+    if (sh) {
+      sh.innerHTML = SHORTHAND_HELP.map((r) => `<tr><td class="whitespace-nowrap align-top font-mono text-sky-300">${esc(r.line)}</td>`
+        + `<td class="text-slate-300">${esc(r.help)}</td></tr>`).join('');
+    }
     const body = $('#help-rows');
     if (!body) return;
     body.innerHTML = shortcutHelpRows().map((r) => {
@@ -4490,6 +5804,24 @@ export function createUI(deps) {
       const run = ACTIONS[hit.action];
       if (run) run(hit);
     });
+
+    // EN NEDTREKKSLISTE MED FOKUS (sluttrunden): Chrome lar `<select>` ta mellomrom selv
+    // (lista åpnes), også med Ctrl, før hendelsen når `document`. MÅLT før: velg et
+    // eksempel i «Examples», trykk Ctrl+Space — ingenting ble regnet. Her fanges
+    // hurtigtastene MED modifikator i fangstfasen, før lista får tasten. Bare de: en
+    // tast uten modifikator er listas egen (piltaster, bokstavsøk).
+    window.addEventListener('keydown', (e) => {
+      if (cadOverlay.isOpen()) return;
+      if (!(e.target && e.target.tagName === 'SELECT')) return;
+      if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
+      const hit = shortcutFor(e, { inField: true });
+      if (!hit) return;
+      e.preventDefault();
+      e.stopPropagation();
+      hideKeyTips();
+      const run = ACTIONS[hit.action];
+      if (run) run(hit);
+    }, true);
 
     document.addEventListener('keyup', (e) => {
       if (e.key === 'Alt' || !e.altKey) hideKeyTips();
@@ -4610,6 +5942,8 @@ export function createUI(deps) {
     mount() {
       setupFields();
       setupShorthand();
+      setupDeferredRender();
+      setupValidationLinks();
       setupShear();
       setupCombos();
       setupDocIO();

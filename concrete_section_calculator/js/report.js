@@ -53,11 +53,23 @@
  */
 
 import { MODULE_NAME, MODULE_VERSION, STRUCTURALCODES_VERSION } from './meta.js';
-import { derived, thetaFor, sectionPolygon, sectionWidth, sectionHeight, layerSummary } from './section.js';
+import { derived, thetaFor, sectionPolygon, sectionWidth, sectionHeight, layerSummary, singleRowStCheck, validate } from './section.js';
 import { derivedMaterials, resolveCreep } from './materials.js';
 import { drawSection, layerLabel } from './section-draw.js';
 import { momentCurvatureSvg, nmDomainSvg, radialUtilisation } from './charts.js';
+import { resolveRows } from './rebar.js';
+import { validationDetail, validationWhere } from './ui.js';
 import {
+  checksWithSingleRowSt,
+  linkShareCheckLabels,
+  messageForCode,
+  resultStMax,
+  shearRowsMode,
+  shearRowLines,
+  shearRowCells,
+  SHEAR_ROW_COLUMNS,
+  shearDetailingRows,
+  checkText as checkTextV6,
   DASH,
   EPS_A_LABEL,
   toNum,
@@ -103,6 +115,8 @@ import {
   shearGoverningModeLabel,
   prestressStageRows,
   prestressLossRows,
+  shearMixedFywk,
+  crackSpacingNote,
 } from './results.js';
 
 /**
@@ -309,6 +323,9 @@ function figure(state, overlay, caption) {
       showDims: true,
       showLabels: true,
       overlay: overlay || null,
+      // Mørk bøyleetikett i målskriftens størrelse: skjermens nedtonede grå på
+      // 0,9 × målskrift forsvinner på et utskrevet ark.
+      stirrupLabel: 'strong',
     });
   } catch {
     svg = '';
@@ -439,14 +456,36 @@ function rebarChapter(state, result, props) {
     summary = [];
   }
   const byId = new Map(summary.map((s) => [s.id, s]));
+  // DELTE RADER (v6 §5): merkes i etiketten, og bjelkelagets egen c/c står med —
+  // `d`-kolonnen er allerede per gruppe. Et lag alene får etiketten som før.
+  const { rows: layerRowList } = resolveRows(layers);
+  const sharedRow = (l) => {
+    const row = layerRowList.find((r) => r.layers.includes(l));
+    return row && row.layers.length > 1 ? row : null;
+  };
+  const labelOf = (l) => {
+    let text = layerLabel(l);
+    if (l.mode !== 'spacing' && Number(l.spacing) > 0) {
+      text += ` c/c ${fmtNumber(Number(l.spacing), 0)}`;
+      if (Number(l.y_offset)) text += `, offset ${fmtNumber(Number(l.y_offset), 0)}`;
+    }
+    const row = sharedRow(l);
+    if (row) {
+      const others = row.layers.filter((o) => o !== l).map((o) => o.id).join(', ');
+      text += ` — same row as ${others}`;
+    }
+    return text;
+  };
 
   const rows = layers.map((l, i) => {
     const s = byId.get(l.id) || {};
     return [
       esc(l.id || `L${i + 1}`),
-      esc(layerLabel(l)),
+      esc(labelOf(l)),
       esc(l.edge === 'top' ? 'Top' : 'Bottom'),
-      fmtLength(l.dc, 0),
+      // Én desimal, som skjermen: d_c = 51,5 mm for Ø12 med Ø10-bøyle og 35 mm overdekning
+      // sto som «52» og stemte ikke med d i neste kolonne.
+      fmtLength(l.dc, 1),
       fmtArea(s.area),
       fmtLength(s.z, 1),
       fmtLength(s.d, 1),
@@ -744,7 +783,7 @@ function strainTable(fs, atNEd) {
  * payloaden, eller ingen kombinasjon kunne få skjær evaluert) gir én ærlig
  * setning, ikke en tom tabell eller stillhet.
  */
-function shearSection(result) {
+function shearSection(result, state = {}) {
   if (!analysisBlock(result)) return '';
   const combo = shearGoverningCombo(result);
   if (!combo || !combo.shear || !combo.shear.evaluated) {
@@ -767,26 +806,70 @@ function shearSection(result) {
     ['d [mm]', fmtLength(s.d, 1)],
     ['b_w [mm]', fmtLength(s.bw, 0)],
     ['z = z_factor·d [mm]', fmtLength(s.z, 1)],
-    ['A_sw/s [mm²/mm]', s.asw_s === null || s.asw_s === undefined ? DASH : fmtNumber(s.asw_s, 4)],
+    // Blandet f_ywk: den omregnede summen (`asw_s_equiv`) er den som kan sammenliknes
+    // med minimumet; den rå summen merkes — samme valg som skjermen.
+    ...(shearMixedFywk(s) && s.asw_s_equiv !== null && s.asw_s_equiv !== undefined
+      ? [['Σ A_sw/s [mm²/mm] (mixed f_ywk, not comparable)', fmtNumber(s.asw_s, 4)],
+        ['A_sw/s,equiv in lowest f_ywk [mm²/mm]', fmtNumber(s.asw_s_equiv, 4)]]
+      : [['A_sw/s [mm²/mm]', s.asw_s === null || s.asw_s === undefined ? DASH : fmtNumber(s.asw_s, 4)]]),
     [
       'A_sw/s,min [mm²/mm]',
       s.asw_s_min === null || s.asw_s_min === undefined ? DASH : fmtNumber(s.asw_s_min, 4),
     ],
     [
-      'A_sw/s,required [mm²/mm]',
+      // Blandet f_ywk: motoren regner kravet med den LAVESTE f_ywk (som `asw_s_equiv`),
+      // og etiketten må si det — ellers sammenliknes det med rå Σ A_sw/s.
+      `A_sw/s,required [mm²/mm]${shearMixedFywk(s) ? ' (at the lowest f_ywk)' : ''}`,
       s.asw_s_required === null || s.asw_s_required === undefined
         ? DASH
         : fmtNumber(s.asw_s_required, 4),
     ],
     ['s_l,max [mm]', fmtLength(s.sl_max, 0)],
     ['s_t,max [mm]', fmtLength(s.st_max, 0)],
+    // ÉN bøylerad (sluttrunden, punkt 6): s_t og 9.2.2(8)-linja står også her. MÅLT før:
+    // eksempel 4 trykket s_t,max = 221 mm uten s_t, og papiret sa ingenting om at de to
+    // beina sto 918 mm fra hverandre.
+    ...(() => {
+      const one = shearRowsMode(s) ? null : singleRowStCheck(state || {}, s.st_max);
+      return one
+        ? [['s_t, largest spacing between legs [mm]', fmtLength(one.st_actual, 0)],
+          ['s_t ≤ s_t,max (EC2 9.2.2(8)) [mm]',
+            `${fmtNumber(one.st_actual, 0)} / ${fmtNumber(one.st_max, 0)} — ${esc(checkTextV6(one.ok))}`]]
+        : [];
+    })(),
   ];
   const note =
     `<p class="note">V_Rd,c is never added to V_Rd,s (EC2 6.2.3(2)); the governing mode ` +
     `above decides whether V_Rd,c (no stirrups needed) or min(V_Rd,s, V_Rd,max) applies. ` +
     `V_Rd,c is reported regardless — it is the number that says whether stirrups were ` +
     `needed at all.</p>`;
-  return `<h4>Shear</h4>${kvTable(rows)}${note}`;
+  return `<h4>Shear</h4>${kvTable(rows)}${shearRowsTable(s, state)}${note}`;
+}
+
+/**
+ * Bøyleradene på papiret (v6 §5): én linje per rad med bidraget til V_Rd,s, og
+ * s_t-kontrollen (pluss minimumet i kraftform ved blandet f_ywk). Tom streng
+ * utenfor radmodus, så et enkelt snitt trykkes som før.
+ */
+function shearRowsTable(s, state) {
+  if (!shearRowsMode(s)) return '';
+  const lines = shearRowLines(s, state?.shear?.stirrups || []);
+  // SAMME kolonner og tallformat som skjermens tabell (`SHEAR_ROW_COLUMNS`).
+  const rows = lines.map((l) => shearRowCells(l).map((c) => esc(c)));
+  const numCols = SHEAR_ROW_COLUMNS.map((c, i) => (c.num ? i : -1)).filter((i) => i >= 0);
+  const detailing = shearDetailingRows(s).map((c) => [
+    `${esc(c.label)} [${esc(c.unit)}]`,
+    `${fmtNumber(c.left, c.decimals)} / ${fmtNumber(c.right, c.decimals)} — ${esc(checkTextV6(c.ok))}`,
+  ]);
+  return `<h4>Stirrup rows</h4>` +
+    table(SHEAR_ROW_COLUMNS.map((c) => c.label), rows, { num: numCols }) +
+    kvTable(detailing) +
+    `<p class="note">V_Rd,s = Σ A_sw,i/s_i · z · f_ywd,i · cot θ over the rows counted. A row with ` +
+    `s > s_l,max = 0.75·d (EC2 9.2.2(6)) is left out while another row meets the limit; if none ` +
+    `does, all are counted and the spacing check fails. s_t is the largest distance between ` +
+    `neighbouring legs in the densest series of links (the rows with the smallest c/c that are ` +
+    `counted), always including the outer stirrup's two legs at the web faces (EC2 9.2.2(8)); ` +
+    `rows at a larger c/c are not counted.</p>`;
 }
 
 /**
@@ -850,7 +933,9 @@ function resultChapter(state, result) {
   const shearBadge = shearCombo
     ? `<div class="result-main result-shear" data-level="${esc(shearStatus.level)}">` +
       `<span class="result-label">${esc(SHEAR_UTILISATION_LABEL)}</span>` +
-      `<span class="result-value">V ${fmtRatio(etaShear, 2)}</span></div>`
+      // Tre desimaler, som η ved siden av (sluttrunden): «η 0.765 · η_V 0.77» så ut
+      // som to ulike avrundingsregler for samme slags tall.
+      `<span class="result-value">${fmtRatio(etaShear, 3)}</span></div>`
     : '';
 
   const head =
@@ -974,7 +1059,11 @@ function resultChapter(state, result) {
 
   const checks = table(
     ['Check', 'Status'],
-    checkRows(result.checks || {}).map((c) => [esc(c.label), esc(c.text)])
+    (() => {
+      // s_t-linja også for én bøylerad (sluttrunden), samme som skjermen.
+      const v = checksWithSingleRowSt(result.checks || {}, singleRowStCheck(state || {}, resultStMax(result)));
+      return checkRows(v.checks, { ...linkShareCheckLabels(result), ...v.labels });
+    })().map((c) => [esc(c.label), esc(c.text)])
   );
 
   const modeNote = fs && failureModeNote(fs.failure_mode)
@@ -993,7 +1082,7 @@ function resultChapter(state, result) {
       xNote +
       atNEdNote +
       radNote +
-      shearSection(result)
+      shearSection(result, state)
   );
 }
 
@@ -1109,7 +1198,7 @@ function slsChapter(state, result) {
     ['φ_ef', `${fmtNumber(sls.phi_ef, 2)} (${creepOrigin})`],
     ['E_cm [MPa]', fmtStress(sls.Ecm, 0)],
     ['E_c,eff = E_cm/(1+φ_ef) [MPa]', fmtStress(sls.Ec_eff, 0)],
-    ['α_e = E_s/E_cm — EC2 7.3.4(2), lign. 7.9', fmtRatio(sls.alpha_e, 4)],
+    ['α_e = E_s/E_cm — EC2 7.3.4(2), Eq. 7.9', fmtRatio(sls.alpha_e, 4)],
     ['f_ct,eff = f_ctm [MPa]', fmtStress(sls.f_ct_eff, 2)],
     ['Exposure class', sls.exposure_class ? esc(sls.exposure_class) : DASH],
     wMaxRow,
@@ -1255,7 +1344,7 @@ function slsRowSection(row) {
         // i andre rader), men lar verdien stå urørt fordi kalleren her
         // allerede har formatert og escapet den (samme kontrakt som resten
         // av rapporten bruker for `<b>`/`<i>` i tabellverdier).
-        'h_c,eff [mm] (spec §3.3, EC2 7.3.2(3))',
+        'h_c,eff [mm] (EC2 7.3.2(3))',
         `<b>${fmtLength(c.h_c_eff, 3)}</b> — governing: <b>${esc(c.h_c_eff_governing)}</b> ` +
         `(2.5(h−d)=${fmtLength(c.h_c_eff_candidates?.['2.5(h-d)'], 1)}, ` +
         `(h−x)/3=${fmtLength(c.h_c_eff_candidates?.['(h-x)/3'], 1)}, h/2=${fmtLength(c.h_c_eff_candidates?.['h/2'], 1)})`,
@@ -1264,28 +1353,28 @@ function slsRowSection(row) {
       ['A_s,eff, tension layers inside A_c,eff [mm²]', fmtArea(c.A_s_eff, 1)],
       ['Layers inside A_c,eff', c.layers_in_zone?.length ? esc(c.layers_in_zone.join(', ')) : DASH],
       ['ρ_p,eff = A_s,eff/A_c,eff — EC2 7.10', fmtNumber(c.rho_p_eff, 6)],
-      ['α_e — EC2 7.3.4(2), lign. 7.9 (E_cm, never E_c,eff)', fmtRatio(c.alpha_e, 4)],
-      ['k_t — EC2 lign. 7.9 (0.4: this is the long-term, quasi-permanent case)', fmtNumber(c.k_t, 2)],
+      ['α_e — EC2 7.3.4(2), Eq. 7.9 (E_cm, never E_c,eff)', fmtRatio(c.alpha_e, 4)],
+      ['k_t — EC2 Eq. 7.9 (0.4: this is the long-term, quasi-permanent case)', fmtNumber(c.k_t, 2)],
       ['σ_s, governing tension layer inside A_c,eff [MPa]', `${fmtStress(c.sigma_s, 3)} (${esc(c.sigma_s_layer)})`],
       [
-        'ε_sm−ε_cm [–] — EC2 lign. 7.9',
+        'ε_sm−ε_cm [–] — EC2 Eq. 7.9',
         `<b>${fmtNumber(c.eps_sm_eps_cm, 6)}</b> — governing: <b>${esc(c.eps_governing)}</b> ` +
         `(main term=${fmtNumber(c.eps_equation, 6)}, floor 0.6σ_s/E_s=${fmtNumber(c.eps_floor, 6)})`,
       ],
       ['ε_1, outer tension face', fmtStrainPermille(c.eps_1, 4)],
       ['ε_2, opposite face', fmtStrainPermille(c.eps_2, 4)],
-      ['ε_r = max(0,ε_2)/ε_1, into k2 — EC2 lign. 7.13', fmtRatio(c.eps_r, 4)],
+      ['ε_r = max(0,ε_2)/ε_1, into k2 — EC2 Eq. 7.13', fmtRatio(c.eps_r, 4)],
       ['k1 (bond) / k2 / k3 / k4 — EC2 7.3.4', `${fmtNumber(c.k1, 3)} / ${fmtNumber(c.k2, 3)} / ${fmtNumber(c.k3, 3)} / ${fmtNumber(c.k4, 3)}`],
       ['c — cover to the outermost bar surface [mm]', fmtLength(c.c, 2)],
-      ['φ_eq = Σn·φ²/Σn·φ — EC2 lign. 7.12 [mm]', fmtLength(c.phi_eq, 2)],
-      ['Bar spacing s [mm]', fmtLength(c.bar_spacing, 1)],
+      ['φ_eq = Σn·φ²/Σn·φ — EC2 Eq. 7.12 [mm]', fmtLength(c.phi_eq, 2)],
+      ['Bar spacing s [mm]', fmtLength(c.bar_spacing, 1) + (crackSpacingNote(c) ? ` — ${esc(crackSpacingNote(c))}` : '')],
       ['Spacing threshold 5(c+φ/2) [mm]', fmtLength(c.spacing_threshold, 1)],
       [
-        's_r,max [mm] — EC2 lign. 7.11',
+        's_r,max [mm] — EC2 Eq. 7.11',
         `<b>${fmtLength(c.sr_max, 3)}</b> — governing: <b>${esc(c.sr_max_branch)}</b> ` +
         `(close=${fmtLength(c.sr_max_close, 2)}, far=${fmtLength(c.sr_max_far, 2)})`,
       ],
-      ['w_k = s_r,max·(ε_sm−ε_cm) — EC2 lign. 7.8 [mm]', fmtNumber(c.w_k, 6)],
+      ['w_k = s_r,max·(ε_sm−ε_cm) — EC2 Eq. 7.8 [mm]', fmtNumber(c.w_k, 6)],
       ['w_max [mm]', c.w_max === null ? `${DASH} (${esc(slsReasonText(c.ok_reason))})` : fmtLength(c.w_max, 2)],
       ['Utilisation w_k/w_max [–]', fmtRatio(c.utilisation, 4)],
       ['w_k ≤ w_max', checkText(c.ok)],
@@ -1559,10 +1648,30 @@ function methodChapter(state, result) {
       )
     : `<h4>Warnings from the calculation</h4><p class="muted">No warnings.</p>`;
 
+  // INNDATAKONTROLLENE (sluttrunden, punkt 6): advarslene `validate()` gir står på papiret
+  // i sin egen del, med samme engelske tekst og de samme tallene som skjermen. MÅLT før:
+  // eksempel 4 sin s_t-advarsel fantes bare på skjermen — rapporten var taus.
+  let inputIssues = [];
+  try { inputIssues = validate(state || {}); } catch { inputIssues = []; }
+  const inputHtml = `<h4>Warnings from the input checks</h4>` + (inputIssues.length
+    ? table(
+      ['Severity', 'Message', 'Code'],
+      inputIssues.map((i) => {
+        const detail = validationDetail(i, state || {});
+        return [
+          esc(i.severity === 'error' ? 'Error' : 'Warning'),
+          esc(messageForCode(i.code)) + validationWhere(i, state || {})
+            + (detail ? `<br><span class="muted text-xs">${esc(detail)}</span>` : ''),
+          `<code>${esc(i.code)}</code>`,
+        ];
+      })
+    )
+    : '<p class="muted">No warnings.</p>');
+
   return chapter(
     8,
     'Assumptions and method',
-    `<ul class="method">${items.join('')}</ul>${warnHtml}`
+    `<ul class="method">${items.join('')}</ul>${inputHtml}${warnHtml}`
   );
 }
 

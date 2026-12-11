@@ -332,13 +332,18 @@ test('validate regel 2: breddekontrollen leser BØYLERADEN, ikke et geometrifelt
   assert.ok(find(beamState({ geometry, layers, shear: shear(row(12)) }), 'layer_too_wide'),
     'Ø12-bøyla skal spise 24 mm av bredden');
 
-  // Flere rader: den GROVESTE gjelder, som i `stirrupCoverDia`.
-  //   Ø6 alene:    2·(40 + 6)  + 175 = 267 ≤ 270  → OK
-  //   Ø6 og Ø12:   2·(40 + 12) + 175 = 279 > 270  → for trangt
+  // Flere rader (ENDRET MED VILJE i v6 §1.2): sideveis er det den YTRE bøyla
+  // som ligger mellom sideoverdekningen og jernene, så det er DENS Ø som teller.
+  // En indre bøyle står inne i snittet og flytter ikke ytterjernene.
+  //   Ø6 ytre (+ Ø12 indre): 2·(40 + 6)  + 175 = 267 ≤ 270  → OK
+  //   Ø12 ytre (+ Ø6 indre): 2·(40 + 12) + 175 = 279 > 270  → for trangt
   assert.ok(!find(beamState({ geometry, layers, shear: shear(row(6)) }), 'layer_too_wide'),
     '2·(40+6) + 175 = 267 ≤ 270');
-  assert.ok(find(beamState({ geometry, layers, shear: shear(row(6), row(12, 'S2')) }),
-    'layer_too_wide'), 'den groveste bøyla styrer, ikke den første raden');
+  assert.ok(!find(beamState({ geometry, layers, shear: shear(row(6), row(12, 'S2')) }),
+    'layer_too_wide'), 'den ytre Ø6 styrer sideveis, ikke den indre Ø12');
+  assert.ok(find(beamState({ geometry, layers,
+    shear: shear({ ...row(6), kind: 'inner' }, { ...row(12, 'S2'), kind: 'outer' }) }),
+  'layer_too_wide'), 'den ytre bøyla er Ø12 her, uansett rekkefølge');
 });
 
 test('validate regel 3: materialfaktorer som ikke kan være 0', () => {
@@ -529,7 +534,7 @@ test('validate skjær 2: asw_below_minimum — KUN når lista er ikke-tom (§4.4
   assert.match(m.message, /0\.2629/);
 });
 
-test('validate skjær 3: stirrup_legs_spacing_exceeds_max — kun med legs > 2, ADVARSEL', () => {
+test('validate skjær 3: stirrup_legs_spacing_exceeds_max — også med legs = 2, ADVARSEL', () => {
   // Bred plate/bjelke, slik at benavstanden faktisk kan bli stor nok.
   const wide = beamState({
     geometry: { b: 2000, h: 600 },
@@ -545,7 +550,9 @@ test('validate skjær 3: stirrup_legs_spacing_exceeds_max — kun med legs > 2, 
   assert.equal(m.severity, 'warning');
   assert.equal(isValid(wide), true, 'en advarsel skal ikke gjøre snittet ugyldig');
 
-  // legs = 2: ingen indre benavstand å sjekke, uansett bredde.
+  // legs = 2 (gjennomgangsrunden): avstanden mellom de to ytre benene ER
+  // tverravstanden, og den kontrolleres også — b = 2000 gir 2000 − 2·(c_side + 6) ≫
+  // s_t,max. Fortsatt ADVARSEL. En smal bjelke (b = 300) gir ingen advarsel.
   const twoLegs = beamState({
     geometry: { b: 2000, h: 600 },
     layers: [{ id: 'L1', mode: 'bars', dia: 20, count: 3, edge: 'bottom', dc: 50 }],
@@ -555,7 +562,19 @@ test('validate skjær 3: stirrup_legs_spacing_exceeds_max — kun med legs > 2, 
       stirrups: [{ id: 'S1', dia: 12, spacing: 100, legs: 2, fywk: 500, alpha: 90 }],
     },
   });
-  assert.ok(!find(twoLegs, 'stirrup_legs_spacing_exceeds_max'));
+  const m2 = find(twoLegs, 'stirrup_legs_spacing_exceeds_max');
+  assert.ok(m2, 'to ben over 2000 mm skal gi advarselen');
+  assert.equal(m2.severity, 'warning');
+  const narrow = beamState({
+    geometry: { b: 300, h: 600 },
+    layers: [{ id: 'L1', mode: 'bars', dia: 20, count: 3, edge: 'bottom', dc: 50 }],
+    shear: {
+      strut_angle_deg: 45,
+      z_factor: 0.9,
+      stirrups: [{ id: 'S1', dia: 12, spacing: 100, legs: 2, fywk: 500, alpha: 90 }],
+    },
+  });
+  assert.ok(!find(narrow, 'stirrup_legs_spacing_exceeds_max'));
 });
 
 test('validate skjær 4: invalid_strut_angle — utenfor 21,8–45°, gjelder ALLTID', () => {
@@ -585,7 +604,10 @@ test('validate skjær 5: stirrup_alpha_unsupported — kun α = 90° i v1', () =
   assert.equal(m.severity, 'error');
 });
 
-test('validate skjær 6: stirrup_mixed_fywk — alle rader må ha samme f_ywk i v1', () => {
+// ENDRET MED VILJE i v6 §1.2: sperrene `stirrup_mixed_fywk` og
+// `stirrup_multiple_rows_unsupported` er fjernet — motoren summerer V_Rd,s rad
+// for rad med radens egen f_ywd, og figur og `dc` leser alle radene.
+test('validate skjær 6: blandet f_ywk og flere rader er lov (v6) — ingen sperre', () => {
   const s = beamState({
     shear: {
       strut_angle_deg: 45,
@@ -596,11 +618,10 @@ test('validate skjær 6: stirrup_mixed_fywk — alle rader må ha samme f_ywk i 
       ],
     },
   });
-  const m = find(s, 'stirrup_mixed_fywk');
-  assert.ok(m, 'mangler stirrup_mixed_fywk');
-  assert.equal(m.severity, 'error');
+  assert.ok(!find(s, 'stirrup_mixed_fywk'));
+  assert.ok(!find(s, 'stirrup_multiple_rows_unsupported'));
 
-  // Samme f_ywk på begge rader: ingen melding.
+  // Samme f_ywk på begge rader: heller ingen melding.
   const same = beamState({
     shear: {
       strut_angle_deg: 45,

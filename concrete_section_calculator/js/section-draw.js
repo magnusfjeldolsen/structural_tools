@@ -36,11 +36,11 @@
  *     Den er den eneste stedet utsnitt og målestokk bestemmes; `drawSection()`
  *     spør den og tegner. Endres marginene, endres begge samtidig.
  *
- *  6. **Bøyler (endringsrunde 4, §5.3) er bevisst NEDTONET og bruker bare
- *     `stirrups[0]`.** `state.shear.stirrups` er en liste fordi ulike rader
- *     langs bjelkens lengde kan ha ulik senneavstand (se `rebar.js`), men én
- *     tverrsnittstegning kan bare vise ÉN fysisk bøyle om gangen — radene er
- *     alternative soner, ikke bøyler som eksisterer samtidig i samme snitt.
+ *  6. **Bøyler (endringsrunde 4, §5.3) er bevisst NEDTONET.** Fra v6 (sak #102)
+ *     tegnes ALLE bøyleradene i samme snitt — ytre, indre og bindere, se
+ *     `stirrupRowsGeometry` — mens det enkle oppsettet med én rad tegnes tegn
+ *     for tegn som før. Radene er bøyler som står samtidig i snittet (med hver
+ *     sin c/c langs bjelken), ikke alternative soner langs spennet.
  *     `stirrupGeometry()` er skilt ut av samme grunn som `sectionViewBox()`:
  *     radiusklemmen, bensnappingen og bøyeradiene skal kunne testes som rene
  *     tall, ikke gjettes fra en tegnet figur.
@@ -50,7 +50,10 @@
  * refererer `N` og `M` til. SVG har y nedover, så `toPaper()` snur z.
  */
 
-import { barPositions, stirrupCoverDia } from './rebar.js';
+import {
+  barPlacementOpts, barPositions, isSimpleStirrupSetup, layerRows, outerStirrupIndex,
+  stirrupKind, stirrupLegPositions,
+} from './rebar.js';
 // `sectionWidth` og ALDRI `state.geometry.b`: plata regnes per meter, og for
 // `sectionType === 'slab'` returnerer `sectionWidth` 1000 uansett hva som ligger
 // igjen i `geometry.b` fra en bjelke. Leste figuren `geometry.b` direkte, kunne
@@ -141,6 +144,13 @@ const MIN_DIM_PX = 10;
  * merkelappen ut over kanten av arket.
  */
 const GLYPH_W = 0.62;
+
+/**
+ * Versalhøyden i Helvetica/Arial (0,716 em), avrundet opp. Brukes der merkelappene
+ * skal holdes fra hverandre loddrett — se `spreadLabels` — og av layouttesten.
+ */
+export const LABEL_ASCENT = 0.72;
+export { GLYPH_W };
 
 /* ------------------------------------------------------------------ *
  * Farger — presentasjonsattributter, ett sted
@@ -244,6 +254,8 @@ function resolveOpts(opts = {}) {
     showLabels: opts.showLabels !== false,
     theme: opts.theme === 'dark' ? 'dark' : 'print',
     overlay: opts.overlay || null,
+    // Se `stirrupLegend`: 'strong' er rapportens lesbare bøyleetikett.
+    stirrupLabel: opts.stirrupLabel === 'strong' ? 'strong' : 'muted',
     u,
   };
 }
@@ -345,14 +357,82 @@ function clipId(d) {
  * lite setter tekst utenfor arket.
  */
 function widestLabel(state) {
-  const layers = Array.isArray(state?.layers) ? state.layers : [];
   let widest = 0;
-  for (const layer of layers) {
-    for (const line of layerLabelLines(layer)) {
+  for (const group of labelGroups(state)) {
+    for (const line of group.lines) {
       widest = Math.max(widest, line.text.length * line.size * GLYPH_W);
     }
   }
   return widest;
+}
+
+/**
+ * MERKELAPPENE, gruppert per RAD (v6 §5).
+ *
+ * Grupper i samme rad (Ø16 og Ø12 flettet) har nesten lik `z` — 2 mm fra hverandre
+ * — og to merkelapper i samme høyde ville blitt skrevet oppå hverandre. En delt rad
+ * får derfor ÉN merkelapp: «5Ø16 + 4Ø12» og «dc = 43 / 41 mm», gruppene i samme
+ * rekkefølge på begge linjene, så hver gruppes `dc` kan leses.
+ *
+ * Et lag alene i sin rad er sin egen gruppe med `layerLabelLines(layer)` uendret, i
+ * `state.layers`-rekkefølge — figuren for et snitt uten delte rader er tegn for tegn
+ * den gamle. `widestLabel` og tegneløkka leser begge herfra (samme grunn som
+ * `layerLabelLines`: plassen og teksten skal ikke kunne bli to regnestykker).
+ */
+function labelGroups(state) {
+  const layers = Array.isArray(state?.layers) ? state.layers.filter(Boolean) : [];
+  const rows = layerRows(layers);
+  const rowOf = new Map();
+  for (const row of rows) for (const l of row.layers) rowOf.set(l, row);
+  const out = [];
+  for (const layer of layers) {
+    const row = rowOf.get(layer);
+    if (!row || row.layers.length < 2) {
+      out.push({ layers: [layer], lines: layerLabelLines(layer) });
+    } else if (row.layers[0] === layer) {
+      // Brytes ved « + » / « / » når linja er bredere enn merkelappsonen tåler: før
+      // ble «Ø16 c/c 200 + Ø12 c/c 200» i en plate klippet til «… + Ø12 c/c 2» av
+      // figurkanten, fordi sonen har et tak (`MARGIN.right.on`) og teksten ikke.
+      const label = wrapAt(row.layers.map(layerLabel), ' + ', FS_LABEL);
+      const dc = wrapAt(row.layers.map((l) => fmt(Number(l?.dc) || 0, 0)), ' / ', FS_DIM, 'dc = ', ' mm');
+      out.push({
+        layers: row.layers,
+        lines: [
+          ...label.map((text) => ({ text, size: FS_LABEL })),
+          ...dc.map((text) => ({ text, size: FS_DIM })),
+        ],
+      });
+    }
+  }
+  return out;
+}
+
+/** Bredden en merkelapplinje får plass til ved skriftfaktor 1, i rapport-mm. */
+const LABEL_WRAP = MARGIN.right.on - LABEL_GAP;
+
+/**
+ * `parts` satt sammen med `sep`, brutt i flere linjer der linja ellers ville blitt
+ * bredere enn `LABEL_WRAP`. Separatoren blir stående på slutten av linja som brytes
+ * («Ø16 c/c 200 +»), så leseren ser at teksten fortsetter. Et enkelt ledd som er for
+ * bredt alene, får en linje for seg — det deles aldri midt i et jern.
+ */
+function wrapAt(parts, sep, size, prefix = '', suffix = '') {
+  const width = (t) => t.length * size * GLYPH_W;
+  const lines = [];
+  let cur = '';
+  parts.forEach((p, i) => {
+    const last = i === parts.length - 1;
+    const head = cur ? `${cur}${sep}${p}` : `${prefix}${p}`;
+    const probe = last ? `${head}${suffix}` : `${head}${sep.trimEnd()}`;
+    if (cur && width(probe) > LABEL_WRAP) {
+      lines.push(`${cur}${sep.trimEnd()}`);
+      cur = p;
+    } else {
+      cur = head;
+    }
+  });
+  lines.push(`${cur}${suffix}`);
+  return lines;
 }
 
 /**
@@ -412,22 +492,44 @@ function labelZone(state, fs = 1) {
  * en figur som er liten uten grunn — det er den fella `ui.js` sto i.
  */
 export function sectionViewBox(state, opts = {}) {
+  return figureLayout(state, opts).vb;
+}
+
+/**
+ * Utsnittet OG plasseringen av bøyleetiketten, i ett regnestykke.
+ *
+ * Etiketten må avgjøres her og ikke i tegneløkka: står den UNDER tverrsnittet (den
+ * fikk ikke plass mellom beina), trenger den plass i bunnmargen, og bunnmargen
+ * bestemmer målestokken. Avgjorde tegneløkka plasseringen alene, ville etiketten blitt
+ * satt utenfor viewBox — samme klasse som punkt 1 i hodekommentaren.
+ *
+ * Rekkefølgen er trygg: plasseringen prøves med målestokken uten ekstra margin. Får
+ * etiketten ikke plass inni da, får den det heller ikke med den (mindre) målestokken
+ * den ekstra bunnmargen gir.
+ */
+function figureLayout(state, opts = {}) {
   const o = resolveOpts(opts);
   const b = Math.max(1e-9, Number(sectionWidth(state || {})) || 0);
   const h = Math.max(1e-9, Number(state?.geometry?.h) || 0);
+  const fs = fontScale(state, o);
 
   const mLeft = (o.showDims ? MARGIN.left.on : MARGIN.left.off) * o.u;
-  const mRight = (o.showLabels ? labelZone(state, fontScale(state, o)) : MARGIN.right.off) * o.u;
-  const mBottom = (o.showDims ? MARGIN.bottom.on : MARGIN.bottom.off) * o.u;
+  const mRight = (o.showLabels ? labelZone(state, fs) : MARGIN.right.off) * o.u;
+  let mBottom = (o.showDims ? MARGIN.bottom.on : MARGIN.bottom.off) * o.u;
   const mTop = MARGIN.top * o.u;
 
   const availW = Math.max(1e-6, o.width - mLeft - mRight);
   // `maxHeight` er allerede i kallerens enhet (se `resolveOpts`), mens
   // marginene er rapport-mm og må ganges med `u`. Sto det `o.maxHeight * o.u`
   // her, ville en eksplisitt høyde blitt tolket i et annet tallrom enn bredden.
-  const availH = Math.max(1e-6, o.maxHeight - mTop - mBottom);
+  const scaleFor = (mb) => Math.min(availW / b, Math.max(1e-6, o.maxHeight - mTop - mb) / h);
+  let scale = scaleFor(mBottom);
 
-  const scale = Math.min(availW / b, availH / h);
+  const legend = stirrupLegend(state, o, fs, scale, mLeft + availW / 2, mBottom);
+  if (legend && legend.below) {
+    mBottom += legend.extraBottom;
+    scale = scaleFor(mBottom);
+  }
 
   // Overskuddsbredde fordeles likt, slik at tverrsnittet sentreres i tegneflaten.
   const slack = (availW - b * scale) / 2;
@@ -437,12 +539,83 @@ export function sectionViewBox(state, opts = {}) {
   const paperH = mTop + mBottom + h * scale;
 
   return {
-    minY: -b / 2 - padLeft / scale,
-    minZ: -h / 2 - padBottom / scale,
-    w: o.width / scale,
-    h: paperH / scale,
-    scale,
+    vb: {
+      minY: -b / 2 - padLeft / scale,
+      minZ: -h / 2 - padBottom / scale,
+      w: o.width / scale,
+      h: paperH / scale,
+      scale,
+    },
+    legend,
   };
+}
+
+/**
+ * Hvor bøyleetiketten står, og hva den sier: `null` uten bøyle, ellers
+ * `{text, lines, size, color, below, yModel, extraBottom}`.
+ *
+ *  - **Inni** (`below: false`): det enkle oppsettet som før — midt i bøylen, med
+ *    maske. Med flere bøylerader
+ *    (v6) settes den i det BREDESTE mellomrommet mellom to loddrette streker, og bare
+ *    hvis den får plass der: en etikett skrevet tvers over fire bein er ikke lesbar,
+ *    maske eller ikke.
+ *  - **Under** (`below: true`): under b-målet, sentrert under tverrsnittet, brutt ved
+ *    « + » om den er bredere enn arket. `extraBottom` er bunnmargen den trenger.
+ *
+ * `opts.stirrupLabel === 'strong'` (rapporten) gir mørk tekst i målskriftens størrelse:
+ * den nedtonede grå på 0,9 × målskrift er lesbar på skjerm, men forsvinner på et
+ * utskrevet ark. Standarden er uendret, så skjermfiguren er som før.
+ */
+function stirrupLegend(state, o, fs, scale, cx, mBottom) {
+  if (sectionPolygon(state || {})) return null;
+  const stirrup = stirrupGeometry(state);
+  if (!stirrup || !(stirrup.y1 > stirrup.y0 && stirrup.z1 > stirrup.z0)) return null;
+  const extra = stirrupRowsGeometry(state);
+  const strong = o.stirrupLabel === 'strong';
+  const fsDim = FS_DIM * o.u * fs;
+  const size = strong ? fsDim : fsDim * 0.9;
+  const color = strong ? 'text' : 'stirrup';
+  const text = extra ? extra.label : stirrup.label;
+  const w = (t) => t.length * size * GLYPH_W;
+  const sw = Math.max(stirrup.dia * scale, 0.18 * o.u);
+
+  let yModel = null;
+  if (!extra) {
+    // Det enkle oppsettet: ALLTID midt i bøylen, som før v6. Å flytte etiketten ut
+    // når den er bredere enn bøylen, ville endret målestokken for en smal bjelke i en
+    // liten skjermfigur — en endring i et snitt ingen har rørt.
+    yModel = (stirrup.y0 + stirrup.y1) / 2;
+  } else {
+    const xs = [stirrup.y0, stirrup.y1, ...stirrup.legY];
+    for (const row of extra.rows) {
+      for (const bx of row.boxes || []) xs.push(bx.y0, bx.y1);
+      for (const y of row.loose || []) xs.push(y);
+      for (const l of row.links || []) xs.push(l.y + linkRadius(l), l.y - linkRadius(l));
+    }
+    xs.sort((a, b) => a - b);
+    let best = null;
+    for (let i = 0; i + 1 < xs.length; i++) {
+      const gap = (xs[i + 1] - xs[i]) * scale - sw - 2 * o.u;
+      if (!best || gap > best.gap) best = { gap, mid: (xs[i] + xs[i + 1]) / 2 };
+    }
+    if (best && w(text) <= best.gap) yModel = best.mid;
+  }
+  if (yModel !== null) {
+    return { text, lines: [text], size, color, below: false, yModel, extraBottom: 0 };
+  }
+
+  // Under tverrsnittet: brutt så hver linje får plass på begge sider av midten.
+  const room = 2 * Math.min(cx, o.width - cx) - 2 * o.u;
+  const lines = [];
+  let cur = '';
+  for (const p of text.split(' + ')) {
+    const cand = cur ? `${cur} + ${p}` : p;
+    if (cur && w(`${cand} +`) > room) { lines.push(`${cur} +`); cur = p; } else cur = cand;
+  }
+  lines.push(cur);
+  const start = o.showDims ? 12 * o.u + fsDim * 0.3 : 1 * o.u;
+  const need = start + size * (1.25 + 1.3 * (lines.length - 1)) + 1 * o.u;
+  return { text, lines, size, color, below: true, yModel: null, start, extraBottom: Math.max(0, need - mBottom) };
 }
 
 /* ------------------------------------------------------------------ *
@@ -461,15 +634,9 @@ export function sectionViewBox(state, opts = {}) {
  */
 function allBars(state) {
   const layers = Array.isArray(state?.layers) ? state.layers : [];
-  const opts = {
-    sectionType: state?.sectionType,
-    cover: state?.cover,
-    cover_side: state?.cover_side,
-    // Boeyla finnes bare i `shear.stirrups` naa. `stirrupCoverDia` tar den
-    // stoerste blant radene, saa den VANNRETTE innrykkingen her og den
-    // loddrette i `dc` bruker noeyaktig samme tall.
-    stirrup_dia: stirrupCoverDia(state || {}),
-  };
+  // SAMME argumenter som payloaden (`barPlacementOpts`): sideveis innrykk fra den
+  // ytre bøyla, og søskenlagene, som et lag i en delt rad trenger (v6 §1.1).
+  const opts = barPlacementOpts(state || {});
   const out = [];
   for (const layer of layers) {
     for (const p of barPositions(layer, drawGeometry(state), opts) || []) {
@@ -525,11 +692,10 @@ function cornerBarDia(bars, y0, y1, z0, z1, stirrupDia) {
  * eller selvoverlappende sider. Klemmen er ikke kosmetikk; uten den blir
  * `<rect rx=...>` udefinert for enkelte tynne plater.
  *
- * `state.shear.stirrups` er en LISTE (flere rader med ulik senneavstand kan
- * tenkes langs bjelkens lengde, se `rebar.js`), men én tverrsnittstegning kan
- * bare vise ÉN fysisk bøyle om gangen — radene representerer alternative
- * soner langs spennet, ikke bøyler som eksisterer samtidig i samme snitt.
- * Derfor brukes bare `stirrups[0]`, den som også er «S1»-eksempelet i planen.
+ * Denne funksjonen beskriver bare den YTRE bøyleraden (`outerStirrupIndex`;
+ * rad 0 når ingen rad har `kind`). Fra v6 er radene i `state.shear.stirrups`
+ * bøyler som står i SAMME snitt — ytre, indre og bindere — og de øvrige radene
+ * beskrives av `stirrupRowsGeometry`, som bygger på rammen herfra.
  *
  * `legs > 2` gir `legY`: y-koordinatene til de INDRE bena, og `legBends`: én
  * liste per ben med de jernene benet skal bøye seg rundt. Tre trinn:
@@ -556,7 +722,15 @@ function cornerBarDia(bars, y0, y1, z0, z1, stirrupDia) {
 export function stirrupGeometry(state) {
   const list = Array.isArray(state?.shear?.stirrups) ? state.shear.stirrups : [];
   if (!list.length) return null;
-  const st = list[0];
+  // Den YTRE raden (v6 §1.2) — uten `kind` er det rad 0, som før.
+  const outerAt = outerStirrupIndex(state || {});
+  // Ingen ytre rad (alle har fått typen inner/link): da finnes det ingen lukket bøyle
+  // langs omkretsen, og figuren skal ikke tegne en (sluttrunden). `validate()` sier
+  // fra med `stirrup_no_outer`. En rad uten `kind` er alltid ytre, så gamle tilstander
+  // tegnes som før.
+  if (outerAt < 0) return null;
+  const stIndex = outerAt;
+  const st = list[stIndex];
 
   const b = Math.max(1e-9, Number(sectionWidth(state || {})) || 0);
   const h = Math.max(1e-9, Number(state?.geometry?.h) || 0);
@@ -587,39 +761,16 @@ export function stirrupGeometry(state) {
   const legY = [];
   const legBends = [];
   if (legs > 2 && innerW > 0) {
-    const pitch = innerW / (legs - 1);
-    for (let i = 1; i < legs - 1; i++) {
-      const even = y0 + i * pitch;
-
-      // Nærmeste jern innenfor det strenge vinduet, og ALDRI et jern et
-      // tidligere ben allerede har tatt: to ben i samme y er ett ben i
-      // figuren, og da hadde brukeren sett færre avskjæringssnitt enn han la inn.
-      // KANDIDATENE ER STREKKARMERINGEN, ikke et hvilket som helst jern. Et
-      // flerbens bøylesett bindes til det ytterste laget; et jern i et indre
-      // lag ligger ikke i noen bøy. Uten dette kunne benet snappe til et
-      // overkantjern 0,67 mm unna et underkantjern og bomme på begge — det
-      // NÆR-BOMMET er nettopp det som ser klumsete ut.
-      const hookZ = bars.reduce((lo, b) => (lo === null || b.z < lo ? b.z : lo), null);
-      const hookable = bars.filter((b) => hookZ !== null && Math.abs(b.z - hookZ) < 1e-9);
-
-      // VINDUET ER KOLLISJONSSONEN, ikke et halvt spenn. Snapper man alltid til
-      // nærmeste jern, flyttes benet selv når den jevne posisjonen står fritt:
-      // med 3 ben og 4 jern havnet det midtre benet 32 mm ut av midten uten at
-      // noe var i veien. Brukeren ba om at benet skal søke til jernet NÅR det
-      // ellers ville kollidert — ikke bestandig. `1.5 ·` gir litt margin, så et
-      // ben som nesten treffer (det som ser klumsete ut) også blir dratt helt
-      // inn i bøyen i stedet for å bli stående og gnisse mot jernet.
-      const touch = hookable.reduce((m, b) => Math.max(m, (b.dia + dia) / 2), 0);
-      let snap = null;
-      let best = Math.min(pitch / 2, 1.5 * touch);
-      for (const bar of hookable) {
-        const d = Math.abs(bar.y - even);
-        if (d < best && !legY.some((y) => Math.abs(y - bar.y) < 1e-9)) {
-          best = d;
-          snap = bar.y;
-        }
-      }
-      const y = snap === null ? even : snap;
+    // BEINAS POSISJONER KOMMER FRA MODELLEN (v6 §1.2): `stirrupLegPositions` i
+    // `rebar.js` er eneste kilde, og payloadens `leg_y` og `s_t`-kontrollen leser
+    // den samme. Jevn fordeling og snapping til strekkjernet (vinduet, «aldri et
+    // jern et annet bein har tatt») står dokumentert der. Her tegnes bare den
+    // ytre radens indre bein; de andre radene tegnes av `stirrupRowsGeometry`.
+    const legs_ = stirrupLegPositions(state || {}, drawGeometry(state))
+      .filter((l) => l.row_index === stIndex && !l.outer);
+    for (const leg of legs_) {
+      const y = leg.y;
+      const snap = leg.snapped ? y : null;
       legY.push(y);
 
       const bends = [];
@@ -679,6 +830,121 @@ export function stirrupGeometry(state) {
   };
 }
 
+/**
+ * `stirrupRowsGeometry(state) -> {rows, label} | null` — bøyleradene UTENOM den ytre
+ * (v6 §1.2/§5), som rene tall. `null` for det enkle oppsettet fra før v6 (én ytre
+ * rad uten manuelle bein): da tegnes figuren nøyaktig som før, og `stirrupGeometry`
+ * alene beskriver den.
+ *
+ * Beinas `y` kommer fra `stirrupLegPositions` — SAMME tall som payloadens `leg_y` og
+ * `s_t`-kontrollen. Figuren legger aldri et bein et annet sted enn motoren regner med;
+ * den flytter bare STREKEN en bøyeradius til siden der beinet går rundt et jern
+ * (samme grep som den ytre bøylas indre bein), slik at jernet ligger i bøyen.
+ *
+ *  - `inner`: beina parvis, venstre mot høyre (1–2, 3–4, …), som lukkede rektangler.
+ *    Topp og bunn som den ytre bøylen, men trukket `INNER_INSET·Ø` inn, så to streker
+ *    som ellers ville ligget oppå hverandre fortsatt kan skilles.
+ *  - `link`: hvert bein en loddrett strek med en liten krok i hver ende.
+ *
+ * `label` er bøyleetiketten for HELE oppsettet: like rader slås sammen
+ * («Ø10 c/c 200 + 2 × inner Ø10 c/c 200»), og summen av bein står til slutt.
+ */
+const INNER_INSET = 0.6;
+
+export function stirrupRowsGeometry(state) {
+  const list = Array.isArray(state?.shear?.stirrups) ? state.shear.stirrups : [];
+  if (!list.length || isSimpleStirrupSetup(state || {})) return null;
+  const outer = stirrupGeometry(state);
+  if (!outer) return null;
+  const outerAt = outerStirrupIndex(state || {});
+  const stIndex = outerAt >= 0 ? outerAt : 0;
+  const bars = allBars(state);
+  const legs = stirrupLegPositions(state || {}, drawGeometry(state));
+
+  // Bøyeradiusen der beinet går rundt et jern: jernet med SAMME y (beinet er snappet
+  // til det), ellers ingen bøy.
+  const barAt = (y, pick) => {
+    const on = bars.filter((b) => Math.abs(b.y - y) < 1e-9);
+    if (!on.length) return null;
+    return on.reduce((a, b) => (a === null || pick(b, a) ? b : a), null);
+  };
+
+  const rows = [];
+  list.forEach((st, i) => {
+    if (i === stIndex) return;
+    const kind = stirrupKind(st, i);
+    const dia = Math.max(0, Number(st?.dia) || 0);
+    const ys = legs.filter((l) => l.row_index === i).map((l) => l.y).sort((a, b) => a - b);
+    const inset = INNER_INSET * dia;
+    const z0 = outer.z0 + inset;
+    const z1 = outer.z1 - inset;
+    if (kind === 'inner') {
+      const boxes = [];
+      for (let k = 0; k + 1 < ys.length; k += 2) {
+        const ya = ys[k];
+        const yb = ys[k + 1];
+        const barA = barAt(ya, (b, a) => b.z < a.z);
+        const barB = barAt(yb, (b, a) => b.z < a.z);
+        const rA = barA ? (barA.dia + dia) / 2 : 0;
+        const rB = barB ? (barB.dia + dia) / 2 : 0;
+        const r0 = Math.max(rA, rB);
+        const radius = Math.max(0, Math.min(r0 > 0 ? r0 : 2 * dia, (z1 - z0) / 2, (yb - ya + rA + rB) / 2));
+        boxes.push({ ya, yb, y0: ya - rA, y1: yb + rB, z0, z1, radius });
+      }
+      // Et oddetall bein i en indre rad er en valideringsfeil; det siste tegnes som et
+      // rett bein, så figuren ikke skjuler at det finnes.
+      const loose = ys.length % 2 === 1 ? [ys[ys.length - 1]] : [];
+      rows.push({ id: st.id, index: i, kind, dia, legY: ys, boxes, loose, z0, z1 });
+    } else {
+      const links = ys.map((y) => {
+        const bot = barAt(y, (b, a) => b.z < a.z);
+        const top = barAt(y, (b, a) => b.z > a.z);
+        const rBot = bot && bot.z < 0 ? (bot.dia + dia) / 2 : 0;
+        const rTop = top && top.z > 0 ? (top.dia + dia) / 2 : 0;
+        return {
+          y,
+          bottom: rBot > 0 ? { z: bot.z, radius: rBot } : null,
+          top: rTop > 0 ? { z: top.z, radius: rTop } : null,
+        };
+      });
+      rows.push({ id: st.id, index: i, kind, dia, legY: ys, links, z0, z1 });
+    }
+  });
+
+  return { rows, label: stirrupSetupLabel(list, stIndex) };
+}
+
+/** Bøyleetiketten for et oppsett med flere rader — se `stirrupRowsGeometry`. */
+function stirrupSetupLabel(list, stIndex) {
+  const desc = (st, i) => {
+    const kind = stirrupKind(st, i);
+    const base = `Ø${fmt(Number(st?.dia) || 0, 0)} c/c ${fmt(Number(st?.spacing) || 0, 0)}`;
+    return i === stIndex || kind === 'outer' ? base : `${kind} ${base}`;
+  };
+  const legsOf = (st) => Math.max(0, Math.round(Number(st?.legs) || 0));
+  const parts = [];
+  const counts = new Map();
+  const legsBy = new Map();
+  list.forEach((st, i) => {
+    const key = desc(st, i);
+    if (!counts.has(key)) { counts.set(key, 0); legsBy.set(key, 0); parts.push({ key, first: i === stIndex }); }
+    counts.set(key, counts.get(key) + 1);
+    legsBy.set(key, legsBy.get(key) + legsOf(st));
+  });
+  // Den ytre raden først, uansett plass i lista: den er rammen resten henger i.
+  parts.sort((a, b) => Number(b.first) - Number(a.first));
+  const legWord = (n) => `${n} ${n === 1 ? 'leg' : 'legs'}`;
+  const name = (p) => (counts.get(p.key) > 1 ? `${counts.get(p.key)} × ${p.key}` : p.key);
+  // Bein fra rader med ULIK c/c står ikke i de samme snittene langs bjelken, og en
+  // sum over dem («Ø10 c/c 150 + link Ø8 c/c 300 (3 legs)») påstår et antall bein
+  // per snitt som ikke finnes. Da står beina per del; summen bare når alle radene har
+  // samme c/c.
+  const spacings = new Set(list.map((st) => Number(st?.spacing) || 0));
+  if (spacings.size > 1) return parts.map((p) => `${name(p)} (${legWord(legsBy.get(p.key))})`).join(' + ');
+  const legsTotal = list.reduce((n, st) => n + legsOf(st), 0);
+  return `${parts.map(name).join(' + ')} (${legWord(legsTotal)})`;
+}
+
 /* ------------------------------------------------------------------ *
  * Tegning
  * ------------------------------------------------------------------ */
@@ -697,7 +963,7 @@ export function stirrupGeometry(state) {
 export function drawSection(state, opts = {}) {
   const o = resolveOpts(opts);
   const c = THEMES[o.theme];
-  const vb = sectionViewBox(state, opts);
+  const { vb, legend } = figureLayout(state, opts);
   const b = Math.max(1e-9, Number(sectionWidth(state || {})) || 0);
   const h = Math.max(1e-9, Number(state?.geometry?.h) || 0);
   const s = vb.scale;
@@ -834,6 +1100,10 @@ export function drawSection(state, opts = {}) {
       g += `<path d="${d}"/>`;
     });
     g += `</g>`;
+    // FLERE RADER (v6 §5): indre bøyler og bindere. Bare når oppsettet ikke er det
+    // enkle — ellers er `extra` null og figuren er tegn for tegn den gamle.
+    const extra = stirrupRowsGeometry(state);
+    if (extra) g += drawStirrupRows(extra, { px, py, s, u: o.u, color: c.stirrup });
     // Én liten etikett, ingen kotering (§5.3 — bevisst nedtonet). Plassert
     // MIDT i bøylen, både vannrett og loddrett: der er tverrsnittet nesten
     // alltid tomt. Den lå før rett over det nedre indre hjørnet — altså
@@ -845,32 +1115,41 @@ export function drawSection(state, opts = {}) {
     // uavhengig av hvor mange ben det er. Bredden er et ANSLAG fra
     // tegnlengden — SVG kan ikke måle tekst uten et DOM, og denne fila er
     // DOM-fri med vilje (§2.3 punkt 2).
-    const labelFs = fsDim * 0.9;
-    // SAMME tegnbreddeanslag som merkelappsonen bruker (`GLYPH_W`). Sto tallet
-    // to steder, kunne det ene bli justert og det andre ikke, og da ville enten
-    // masken bli for smal (bena skinner gjennom teksten) eller sonen for trang.
-    const labelW = stirrup.label.length * labelFs * GLYPH_W;
-    const labelX = (px(stirrup.y0) + px(stirrup.y1)) / 2;
-    const labelY = (py(stirrup.z0) + py(stirrup.z1)) / 2;
-    g += `<rect x="${r(labelX - labelW / 2)}" y="${r(labelY - labelFs * 0.95)}" ` +
-         `width="${r(labelW)}" height="${r(labelFs * 1.35)}" fill="${c.concreteFill}" stroke="none"/>`;
-    g += `<text x="${r(labelX)}" y="${r(labelY)}" text-anchor="middle" ` +
-         `font-family="${FONT}" font-size="${r(labelFs)}" fill="${c.stirrup}">` +
-         `${esc(stirrup.label)}</text>`;
+    //
+    // HVOR den står, avgjøres av `stirrupLegend` (via `figureLayout`), fordi en
+    // etikett under tverrsnittet trenger bunnmarg — se der.
+    const labelFs = legend.size;
+    const labelColor = c[legend.color];
+    if (!legend.below) {
+      const labelText = legend.text;
+      // SAMME tegnbreddeanslag som merkelappsonen bruker (`GLYPH_W`). Sto tallet
+      // to steder, kunne det ene bli justert og det andre ikke, og da ville enten
+      // masken bli for smal (bena skinner gjennom teksten) eller sonen for trang.
+      const labelW = labelText.length * labelFs * GLYPH_W;
+      const labelX = px(legend.yModel);
+      const labelY = (py(stirrup.z0) + py(stirrup.z1)) / 2;
+      g += `<rect x="${r(labelX - labelW / 2)}" y="${r(labelY - labelFs * 0.95)}" ` +
+           `width="${r(labelW)}" height="${r(labelFs * 1.35)}" fill="${c.concreteFill}" stroke="none"/>`;
+      g += `<text x="${r(labelX)}" y="${r(labelY)}" text-anchor="middle" ` +
+           `font-family="${FONT}" font-size="${r(labelFs)}" fill="${labelColor}">` +
+           `${esc(labelText)}</text>`;
+    } else {
+      // Under tverrsnittet (og under b-målet): ingen bein å krysse, ingen maske.
+      const x = (px(-b / 2) + px(b / 2)) / 2;
+      legend.lines.forEach((line, i) => {
+        const y = py(-h / 2) + legend.start + labelFs * (1.0 + 1.3 * i);
+        g += `<text data-role="stirrup-legend" x="${r(x)}" y="${r(y)}" text-anchor="middle" ` +
+             `font-family="${FONT}" font-size="${r(labelFs)}" fill="${labelColor}" stroke="none">` +
+             `${esc(line)}</text>`;
+      });
+    }
     parts.push(g);
   }
 
   /* --- Armering ----------------------------------------------------- */
   const layers = Array.isArray(state?.layers) ? state.layers : [];
-  const barOpts = {
-    sectionType: state?.sectionType,
-    cover: state?.cover,
-    cover_side: state?.cover_side,
-    // Boeyla finnes bare i `shear.stirrups` naa. `stirrupCoverDia` tar den
-    // stoerste blant radene, saa den VANNRETTE innrykkingen her og den
-    // loddrette i `dc` bruker noeyaktig samme tall.
-    stirrup_dia: stirrupCoverDia(state || {}),
-  };
+  // Se `allBars`: én kilde til argumentene, så figuren og payloaden ser samme jern.
+  const barOpts = barPlacementOpts(state || {});
 
   const drawn = [];   // {layer, bars}
   let bars = `<g data-role="rebar" fill="${c.rebar}">`;
@@ -935,22 +1214,69 @@ export function drawSection(state, opts = {}) {
     // SAMME `LABEL_GAP` som `labelZone()` reserverte plass etter. Teksten skal
     // starte der marginregnestykket sa at den skulle starte.
     const xText = xEnd + LABEL_GAP * o.u;
-    for (const { layer, bars: pos } of drawn) {
+    // Én merkelapp per GRUPPE (`labelGroups`): et lag alene, eller en hel delt rad.
+    const barsOf = new Map(drawn.map((d) => [d.layer, d.bars]));
+    const placed = [];
+    for (const group of labelGroups(state)) {
+      const pos = group.layers.flatMap((l) => barsOf.get(l) || []);
       if (!pos.length) continue;
       const z = pos.reduce((a, p) => a + (Number(p.z) || 0), 0) / pos.length;
       const yRight = Math.max(...pos.map((p) => Number(p.y) || 0));
-      const lines = layerLabelLines(layer);
-      g += `<line x1="${r(px(yRight))}" y1="${r(py(z))}" x2="${r(xText - 1 * o.u)}" y2="${r(py(z))}" ` +
-           `stroke="${c.dim}" stroke-width="${r(sw)}" stroke-dasharray="${r(1.2 * o.u)} ${r(1.2 * o.u)}"/>`;
-      g += `<text x="${r(xText)}" y="${r(py(z) + fsLabel * 0.35)}" font-family="${FONT}" ` +
-           // `o.fs` OGSÅ her. `labelZone()` reserverer bredden med den, så
-           // uten den ville sonen vært reservert for en stor skrift og teksten
-           // satt med en liten — samme tall, to steder, og det ene glemt.
-           // MÅLT da nettopp det skjedde: «dc = 57 mm» ble stående på 3,79 px
-           // mens måltallene rundt gikk til 10.
-           `font-size="${r(lines[0].size * o.u * fs)}" fill="${c.text}">${esc(lines[0].text)}</text>`;
-      g += `<text x="${r(xText)}" y="${r(py(z) + fsLabel * 0.35 + fsDim * 1.25)}" font-family="${FONT}" ` +
-           `font-size="${r(lines[1].size * o.u * fs)}" fill="${c.dim}">${esc(lines[1].text)}</text>`;
+      // Grunnlinjene relativt til ankeret (jernradens høyde på papiret). Første linje
+      // og «dc»-linja står der de alltid har stått; ekstra linjer fra `wrapAt` settes
+      // mellom dem.
+      const base = [];
+      group.lines.forEach((line, i) => {
+        if (i === 0) base.push(fsLabel * 0.35);
+        else base.push(base[i - 1] + (line.size === FS_LABEL ? fsLabel * 1.2 : fsDim * 1.25));
+      });
+      const last = group.lines.length - 1;
+      placed.push({
+        group, yRight, anchor: py(z), want: py(z), base,
+        // BLEKKET, ikke en romslig boks: versalhøyden i Helvetica er 0,72 em, og
+        // tekstene her («3Ø20», «Ø12 c/c 200», «dc = 41 mm») har ingen
+        // underlengder. En romsligere boks ville flyttet merkelapper som står
+        // tett men fritt i snitt fra før v6 (to plate-lag 35 mm fra hverandre står
+        // 0,08 mm fra hverandre på A4) — og de skal tegnes som før.
+        top: base[0] - group.lines[0].size * o.u * fs * LABEL_ASCENT,
+        bottom: base[last],
+      });
+    }
+    // Luft mellom to merkelapper når minst én av dem er en DELT rad (v6). Mellom to
+    // lag alene kreves bare at blekket ikke overlapper: slik har figuren alltid
+    // vært, og et snitt fra før v6 skal gi samme SVG (`v6-legacy`-fasiten).
+    const gapFor = (a, b) => (a.group.layers.length > 1 || b.group.layers.length > 1 ? 0.4 * fsDim : 0);
+    spreadLabels(placed, { gap: gapFor, max: paperH - 0.5 * o.u });
+    for (const p of placed) {
+      const lines = p.group.lines;
+      const dash = `stroke="${c.dim}" stroke-width="${r(sw)}" stroke-dasharray="${r(1.2 * o.u)} ${r(1.2 * o.u)}"`;
+      if (Math.abs(p.anchor - p.want) < 1e-9) {
+        g += `<line x1="${r(px(p.yRight))}" y1="${r(p.want)}" x2="${r(xText - 1 * o.u)}" y2="${r(p.want)}" ${dash}/>`;
+      } else {
+        // Flyttet for ikke å kollidere med naboen: lederen går vannrett ut av
+        // betongen og knekker så opp/ned til merkelappen, så det fortsatt er
+        // entydig hvilken jernrad teksten hører til.
+        const xKnee = xEnd + 2 * o.u;
+        g += `<path fill="none" d="M ${r(px(p.yRight))} ${r(p.want)} L ${r(xKnee)} ${r(p.want)} ` +
+             `L ${r(xText - 1 * o.u)} ${r(p.anchor)}" ${dash}/>`;
+      }
+      // Grunnlinjene legges på ankeret ÉN OG ÉN, i samme rekkefølge som før
+      // (`py(z) + fsLabel·0,35 + fsDim·1,25`): flyttall summert i en annen rekkefølge
+      // kan avrunde annerledes på tredje desimal, og et snitt med én rad skal gi
+      // nøyaktig samme SVG som før v6.
+      let y = p.anchor;
+      lines.forEach((line, i) => {
+        y = i === 0 ? y + fsLabel * 0.35
+          : y + (line.size === FS_LABEL ? fsLabel * 1.2 : fsDim * 1.25);
+        // `o.fs` OGSÅ her. `labelZone()` reserverer bredden med den, så
+        // uten den ville sonen vært reservert for en stor skrift og teksten
+        // satt med en liten — samme tall, to steder, og det ene glemt.
+        // MÅLT da nettopp det skjedde: «dc = 57 mm» ble stående på 3,79 px
+        // mens måltallene rundt gikk til 10.
+        const fill = line.size === FS_LABEL ? c.text : c.dim;
+        g += `<text x="${r(xText)}" y="${r(y)}" font-family="${FONT}" ` +
+             `font-size="${r(line.size * o.u * fs)}" fill="${fill}">${esc(line.text)}</text>`;
+      });
     }
     parts.push(g + `</g>`);
   }
@@ -960,6 +1286,122 @@ export function drawSection(state, opts = {}) {
          `viewBox="0 0 ${r(paperW)} ${r(paperH)}" role="img" ` +
          `aria-label="Cross-section ${esc(fmt(b, 0))} x ${esc(fmt(h, 0))} mm">` +
          parts.join('') + `</svg>`;
+}
+
+/**
+ * Skyver merkelappene loddrett fra hverandre der de ellers ville overlappet.
+ *
+ * Hver merkelapp har et ønsket anker (`want`, jernradens høyde på papiret) og en
+ * utstrekning rundt det (`top`/`bottom`, relativt til ankeret). To rader 40–50 mm fra
+ * hverandre i et høyt snitt — 2Ø20 over «3Ø25 + 2Ø16», eller to delte rader — står på
+ * papiret bare et par millimeter fra hverandre, og «dc = …»-linja til den øverste ble
+ * skrevet oppå navnet til den nederste.
+ *
+ * Først nedover (hver lapp minst `gap` under den over), så oppover fra bunnen om den
+ * nederste havnet under `max`. Lapper som ikke overlapper, blir stående på `want`, og
+ * da tegnes lederen som den rette streken den alltid har vært — et snitt uten trengsel
+ * får samme SVG som før.
+ */
+function spreadLabels(placed, { gap, max }) {
+  const list = placed.slice().sort((a, b) => a.want - b.want);
+  for (let i = 1; i < list.length; i++) {
+    const prev = list[i - 1];
+    const cur = list[i];
+    const min = prev.anchor + prev.bottom + gap(prev, cur) - cur.top;
+    if (cur.anchor < min) cur.anchor = min;
+  }
+  const lastOne = list[list.length - 1];
+  if (lastOne && lastOne.anchor + lastOne.bottom > max) {
+    lastOne.anchor = max - lastOne.bottom;
+    for (let i = list.length - 2; i >= 0; i--) {
+      const next = list[i + 1];
+      const cur = list[i];
+      const lim = next.anchor + next.top - gap(cur, next) - cur.bottom;
+      if (cur.anchor > lim) cur.anchor = lim;
+    }
+  }
+}
+
+/**
+ * Bøyeradiusen en binder tegnes med: den STØRSTE av de to krokene. Én radius for
+ * begge, fordi den rette delen er én loddrett strek — sto den en topp-radius til
+ * siden for jernet og bunnkroken startet en bunn-radius til siden, ble buen tegnet
+ * mellom to punkter som ikke ligger symmetrisk om jernet, og SVG strakk den til en
+ * skjev ellipse. En krok rundt et mindre jern står dermed litt løst — som en binder
+ * bøyd over én dor.
+ */
+function linkRadius(l) {
+  return Math.max(0, l?.top?.radius || 0, l?.bottom?.radius || 0);
+}
+
+/**
+ * Indre bøyler og bindere som SVG (inne i bøylegruppa, som arver strek og farge).
+ * Hvert element bærer `data-leg-y` med beinas MODELL-y (mm), så en test kan
+ * sammenlikne figuren med payloadens `leg_y` uten å gjette hvilken strek som er hva.
+ */
+function drawStirrupRows(extra, { px, py, s, u, color }) {
+  let out = '';
+  for (const row of extra.rows) {
+    const sw = Math.max(row.dia * s, 0.18 * u);
+    out += `<g data-role="stirrup-row" data-row="${esc(row.id)}" data-kind="${row.kind}" ` +
+      `stroke="${color}" stroke-width="${r(sw)}" fill="none">`;
+    if (row.kind === 'inner') {
+      for (const b of row.boxes) {
+        const rx = b.radius * s;
+        out += `<rect data-leg-y="${r(b.ya)} ${r(b.yb)}" x="${r(px(b.y0))}" y="${r(py(b.z1))}" ` +
+          `width="${r((b.y1 - b.y0) * s)}" height="${r((b.z1 - b.z0) * s)}" rx="${r(rx)}" ry="${r(rx)}"/>`;
+      }
+      for (const y of row.loose) {
+        const x = r(px(y));
+        out += `<path data-leg-y="${r(y)}" d="M ${x} ${r(py(row.z1))} L ${x} ${r(py(row.z0))}"/>`;
+      }
+    } else {
+      for (const l of row.links) {
+        out += `<path data-leg-y="${r(l.y)}" d="${linkPath(l, row, { px, py, s })}"/>`;
+      }
+    }
+    out += `</g>`;
+  }
+  return out;
+}
+
+/**
+ * Én binder: loddrett strek med krok i hver ende. Går den rundt et jern, står streken
+ * en bøyeradius til høyre for jernet og kroken er en halvsirkel rundt det, med en kort
+ * hale (135°-kroken). Uten jern å gripe: en kort skrå hale, så det fortsatt ser ut som
+ * en binder og ikke som et løst jern.
+ */
+function linkPath(l, row, { px, py, s }) {
+  const tail = Math.max(4 * row.dia, 1) * s;
+  const parts = [];
+  const top = l.top;
+  const bot = l.bottom;
+  // Én radius for begge krokene — se `linkRadius`. Streken står den radiusen til
+  // SIDEN for jernet den griper, aldri gjennom senteret.
+  const R = linkRadius(l);
+  const xL = r(px(l.y) + R * s);
+  if (top) {
+    const rp = R * s;
+    const zc = py(top.z);
+    // Halen peker ned-til-venstre fra jernets venstre side; buen går over jernet.
+    parts.push(`M ${r(px(l.y) - rp + tail * 0.6)} ${r(zc + tail * 0.6)} L ${r(px(l.y) - rp)} ${r(zc)}`);
+    parts.push(`A ${r(rp)} ${r(rp)} 0 0 1 ${r(px(l.y) + rp)} ${r(zc)}`);
+    parts.push(`L ${xL} ${r(bot ? py(bot.z) : py(row.z0))}`);
+  } else {
+    const yTop = py(row.z1);
+    parts.push(`M ${r(Number(xL) - tail * 0.6)} ${r(yTop + tail * 0.6)} L ${xL} ${r(yTop)}`);
+    parts.push(`L ${xL} ${r(bot ? py(bot.z) : py(row.z0))}`);
+  }
+  if (bot) {
+    const rp = R * s;
+    const zc = py(bot.z);
+    parts.push(`A ${r(rp)} ${r(rp)} 0 0 1 ${r(px(l.y) - rp)} ${r(zc)}`);
+    parts.push(`L ${r(px(l.y) - rp + tail * 0.6)} ${r(zc - tail * 0.6)}`);
+  } else {
+    const yBot = py(row.z0);
+    parts.push(`L ${r(Number(xL) - tail * 0.6)} ${r(yBot - tail * 0.6)}`);
+  }
+  return parts.join(' ');
 }
 
 /**

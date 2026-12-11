@@ -130,6 +130,8 @@ export function startApp() {
       return store.getState().result;
     }
 
+    // Payloaden som tekst FØR den sendes — klienten kan gjøre om på objektet.
+    const sentJson = JSON.stringify(payload);
     cancelRequested = false;
     currentMsgId = null;
     ui.setBusy(true);
@@ -171,6 +173,17 @@ export function startApp() {
       ui.setBusy(false);
     }
 
+    // ET SVAR PÅ ET ANNET SNITT VISES IKKE (sluttrunden). Ble et eksempel eller en fil
+    // lastet — eller noe annet endret — mens motoren regnet, gjelder svaret tilstanden
+    // FØR endringen. MÅLT før: eksempel 2 → Calculate → eksempel 3 viste eksempel 2
+    // sine tall ved siden av eksempel 3 sin figur. Sammenlikningen er på payloaden,
+    // det motoren faktisk fikk: lik payload er samme spørsmål.
+    let current = null;
+    try { current = JSON.stringify(buildPayload(store.getState())); } catch { current = null; }
+    if (current !== sentJson) {
+      ui.render();
+      return null;
+    }
     store.setResult(result);
     // Ingen `clearStale()` lenger: foreldelsesbegrepet er borte. Enhver endring i
     // `combos` ugyldiggjør resultatet med én gang (§4.7), fordi `governing` kan

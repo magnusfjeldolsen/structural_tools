@@ -26,12 +26,13 @@
 
 import { SCHEMA_VERSION } from './meta.js';
 import {
-  createCombo, createLayer, createStirrup, DEFAULT_STIRRUP_DIA,
-  COMBO_TYPES, recomputeAutoDc, stackedDc, stirrupCoverDia,
+  createCombo, createLayer, createStirrup, DEFAULT_STIRRUP_DIA, spacingLayerToBars,
+  COMBO_TYPES, recomputeAutoDc, stackedDc, stirrupCoverDia, stirrupSideDia,
   autoComboName,
   isAutoComboName,
+  barArea, layerArea, layerRows, normaliseRowFields,
 } from './rebar.js';
-import { allowedAnalyses, SLAB_WIDTH } from './section.js';
+import { allowedAnalyses, barGeometry, derived, SLAB_WIDTH } from './section.js';
 import { normalizePolygon, polygonBounds, rectanglePolygon } from './polygon.js';
 import {
   CEMENT_CLASSES, CREEP_DEFAULTS, EXPOSURE_CLASSES, PRESTRESS_STAGE_DEFAULTS, SLS_DEFAULTS,
@@ -292,11 +293,59 @@ function captureSection(s) {
   const out = {};
   if (s.geometry) out.geometry = cloneGeometry(s.geometry);
   if (Array.isArray(s.layers)) out.layers = s.layers.map((l) => ({ ...l }));
-  if (s.shear) out.shear = { ...s.shear, stirrups: (s.shear.stirrups || []).map((st) => ({ ...st })) };
+  if (s.shear) out.shear = { ...s.shear, stirrups: (s.shear.stirrups || []).map(cloneStirrup) };
   for (const key of ['cover', 'cover_side']) {
     if (key in s) out[key] = s[key];
   }
   return out;
+}
+
+/** Én bøylerad kopiert. `leg_y` (v6) er en liste og skal ikke deles mellom tilstander. */
+function cloneStirrup(st) {
+  return Array.isArray(st?.leg_y) ? { ...st, leg_y: st.leg_y.slice() } : { ...st };
+}
+
+/**
+ * Tar laget `id` ut av raden det deler (v6 §1.1) — før det slettes, eller når
+ * det flyttes til den andre kanten. Lagene som er igjen i raden SKAL forbli én
+ * rad: de skrives om til kanonisk form, første gjenværende lag (i
+ * `layers`-rekkefølge) uten `row_with` og de andre pekende på det. Å bare
+ * slette pekerne til laget ville delt raden i to, og å peke dem videre kan gi
+ * ring. En peker til laget fra et lag UTENFOR raden (en ugyldig peker) fjernes.
+ */
+function detachFromRow(layers, id) {
+  const row = layerRows(layers).find((r) => r.layers.some((l) => l.id === id));
+  const rest = row ? row.layers.filter((l) => l.id !== id).map((l) => l.id) : [];
+  const drop = (l) => {
+    const { row_with: _gone, ...o } = l;
+    return o;
+  };
+  return layers.map((l) => {
+    if (l.id === id) return drop(l);
+    if (rest.length > 1 && rest.includes(l.id)) return l.id === rest[0] ? drop(l) : { ...l, row_with: rest[0] };
+    if (rest.length === 1 && l.id === rest[0]) return drop(l);
+    return l.row_with === id ? drop(l) : l;
+  });
+}
+
+/**
+ * Er den parkerte bjelken nøyaktig standardbjelken, slik `defaultState()` lager den?
+ * Id-ene ses bort fra (løpenumrene kan ha gått), og `dc` regnes med tilstandens
+ * egne EC2 8.2-parametere, som er felles for snittene.
+ */
+function isUntouchedDefaultBeam(beam, s = {}) {
+  const d = defaultState();
+  const fresh = captureSection({ ...d, spacing: s.spacing || d.spacing });
+  fresh.layers = recomputeAutoDc({ ...d, spacing: s.spacing || d.spacing });
+  const strip = (sec) => JSON.stringify({
+    geometry: sec.geometry,
+    cover: sec.cover,
+    cover_side: sec.cover_side,
+    layers: (sec.layers || []).map(({ id: _id, ...l }) => l),
+    stirrups: ((sec.shear || {}).stirrups || []).map(({ id: _id, ...st }) => st),
+    shear: { ...(sec.shear || {}), stirrups: undefined },
+  });
+  return strip(captureSection(beam)) === strip(fresh);
 }
 
 /** `stash` med begge halvdelene kopiert — se `captureSection`. */
@@ -395,7 +444,7 @@ function cloneState(s) {
     // `stirrups` klones som ARRAY av nye objekter, av samme grunn som
     // `combos` under: `{ ...s.shear }` ville kopiert selve arrayen ved
     // REFERANSE, og en bøylerad endret utenfra ville mutert tilstanden.
-    shear: { ...s.shear, stirrups: (s.shear?.stirrups || []).map((st) => ({ ...st })) },
+    shear: { ...s.shear, stirrups: (s.shear?.stirrups || []).map(cloneStirrup) },
     options: { ...s.options },
     doc: { ...s.doc },
     prestress: { ...s.prestress },
@@ -791,7 +840,12 @@ export function createStore(initial) {
       // dette er sperra for programmatiske kall (workflow-API, tester).
       // Eneste kallsted (`setupShear` i ui.js) ignorerer `null`.
       if (state.sectionType === 'slab') return null;
-      const row = createStirrup(state, { id: nextStirrupId(), ...patch });
+      // FLERE RADER (v6 §1.2). Den første raden er den ytre bøylen; en rad som
+      // legges TIL er en indre, og får typen skrevet ut — ellers ville den
+      // blitt den ytre i det stille om rad 0 ble slettet, og sideinnrykket
+      // (`stirrupSideDia`) ville byttet bøyle uten at brukeren valgte det.
+      const kind = (state.shear.stirrups || []).length && !('kind' in patch) ? { kind: 'inner' } : {};
+      const row = createStirrup(state, { id: nextStirrupId(), ...kind, ...patch });
       state = cloneState({
         ...state,
         shear: { ...state.shear, stirrups: [...(state.shear.stirrups || []), row] },
@@ -807,6 +861,13 @@ export function createStore(initial) {
      * eneste kilde til diameteren.
      */
     updateStirrup(id, values) {
+      // `dc` avhenger av de AVLEDEDE bøylediameterne, ikke av feltet `dia` alene:
+      // å gjøre en Ø12-rad om til `link` endrer `stirrupCoverDia` (bindere teller
+      // ikke) uten at `dia` er nevnt. MÅLT før: ytre Ø8 + rad Ø12 gjort om til
+      // `link` ga L1 dc = 57 der 53 er riktig, helt til noe annet trigget en
+      // omregning. Sammenlikn før/etter, som `patch` gjør.
+      const beforeCover = stirrupCoverDia(state);
+      const beforeSide = stirrupSideDia(state);
       state = cloneState({
         ...state,
         shear: {
@@ -814,7 +875,10 @@ export function createStore(initial) {
           stirrups: (state.shear.stirrups || []).map((st) => (st.id === id ? { ...st, ...values } : st)),
         },
       });
-      if ('dia' in values) applyAutoDc();
+      if ('dia' in values || stirrupCoverDia(state) !== beforeCover
+        || stirrupSideDia(state) !== beforeSide) {
+        applyAutoDc();
+      }
       notify();
       return state;
     },
@@ -968,6 +1032,141 @@ export function createStore(initial) {
     },
 
     /**
+     * Finnes det en parkert bjelke som «Regn som bred bjelke» ville erstattet?
+     *
+     * En URØRT standardbjelke teller ikke (sluttrunden): den ble parkert bare fordi
+     * brukeren startet på «Beam» og byttet til «Slab», og «Replace earlier beam?»
+     * spurte da om en bjelke brukeren aldri hadde laget.
+     */
+    hasParkedBeam() {
+      const beam = (state.stash || {}).beam;
+      return Boolean(beam) && !isUntouchedDefaultBeam(beam, state);
+    },
+
+    /**
+     * «Regn som bred bjelke» (v6 §4, gjennomgangsrunden): plata blir en BJELKE med
+     * `b = 1000`.
+     *
+     * - Hvert `Ø c/c s`-lag blir `count = round(1000/s)` jern. Arealet per meter er
+     *   bevart opp til avrundingen (c150: 6,67 → 7 jern, +5 %); `summary` sier hvor mye.
+     * - Et lag ALENE i sin rad beholder c/c `s` når jernene får plass innenfor bøylen
+     *   (`(n−1)·s/2 + Ø/2 ≤ b/2 − c_side − Ø_bøyle`); ellers automatisk plassering.
+     *   MÅLT før: c100 og c150 ga `row_bars_outside_stirrup` — et c/c-rutenett over
+     *   hele meteren ligger utenfor bøylen i en bjelke.
+     * - Lag som DELER rad gjøres om til automatisk fletting (uten c/c og offset): to
+     *   c/c-rutenett med ett jern færre i det ene mistet areal (Ø12 c200: 565 → 452).
+     * - Én ytre standardbøyle med c/c som oppfyller s_l,max = 0,75·d for det nye snittet
+     *   (rundet NED til 25 mm, maks 200). Når Ø_standard ikke gir ρ_w,min (9.2.2(5)) på
+     *   den c/c-en, tas neste diameter. Indre bøyler legges IKKE til: s_t-advarselen
+     *   (9.2.2(8)) forteller brukeren at de trengs.
+     *
+     * Plata PARKERES i `stash.slab` som ved et vanlig typebytte. En parkert BJELKE
+     * erstattes bare når kalleren sier det (`overwriteParkedBeam: true`): ellers
+     * returneres `{converted: false, reason: 'parked_beam_exists'}` og ingenting endres —
+     * brukerens bjelke skal ikke forsvinne i det stille. `hasParkedBeam()` sier på
+     * forhånd om det er tilfellet.
+     *
+     * @param {{overwriteParkedBeam?: boolean}} [opts]
+     * @returns {{converted: boolean, reason?: string, replacedParkedBeam?: boolean,
+     *   layers?: Array<{id:string, dia:number, spacing_before:number, count:number,
+     *   area_before:number, area_after:number, placement:'cc'|'auto',
+     *   auto_reason:null|'shared_row'|'does_not_fit'}>,
+     *   stirrup?: {id:string, dia:number, spacing:number, sl_max:number|null}}}
+     */
+    convertSlabToWideBeam({ overwriteParkedBeam = false } = {}) {
+      if (state.sectionType !== 'slab') return { converted: false, reason: 'not_slab' };
+      const parkedBeam = store.hasParkedBeam();
+      if (parkedBeam && !overwriteParkedBeam) {
+        return { converted: false, reason: 'parked_beam_exists' };
+      }
+      const parked = captureSection(state);
+      const rows = layerRows(state.layers);
+      const coverSide = Number(state.cover_side) || 0;
+      // Bøylen først: den bestemmer om et c/c-rutenett får plass innenfor den.
+      let stirrup = createStirrup({ ...state, sectionType: 'beam' }, { id: nextStirrupId() });
+      const stDia = Number(stirrup.dia) || 0;
+      const summary = [];
+      const layers = state.layers.map((l) => {
+        if (l.mode !== 'spacing') return { ...l };
+        const row = rows.find((r) => r.layers.includes(l));
+        const shared = Boolean(row && row.layers.length > 1);
+        const s = Number(l.spacing);
+        const dia = Number(l.dia);
+        // `ceil`, ikke `round` (sluttrunden): arealet skal aldri gå NED. MÅLT før: c300
+        // ga round(3,33) = 3 jern, −10 % armering uten annet enn en linje i kvitteringen.
+        const count = Math.max(1, Math.ceil(SLAB_WIDTH / s - 1e-9));
+        const fits = (count - 1) * s / 2 + dia / 2 <= SLAB_WIDTH / 2 - coverSide - stDia + 1e-9;
+        const keepCc = !shared && fits;
+        const out = { ...l, mode: 'bars', count };
+        if (keepCc) out.spacing = s;
+        else delete out.spacing;
+        delete out.y_offset;
+        const conv = createLayer({ sectionType: 'beam' }, out);
+        summary.push({
+          id: l.id, dia, spacing_before: s, count,
+          area_before: layerArea(l), area_after: layerArea(conv),
+          placement: keepCc ? 'cc' : 'auto',
+          auto_reason: keepCc ? null : (shared ? 'shared_row' : 'does_not_fit'),
+        });
+        return conv;
+      });
+      const geometry = { b: SLAB_WIDTH, h: (state.geometry || {}).h };
+      const shell = { ...state, sectionType: 'beam', geometry, layers };
+      state = normalise(cloneState({
+        ...shell,
+        shear: { ...state.shear, stirrups: [stirrup] },
+        stash: { ...(state.stash || {}), slab: parked, beam: null },
+        result: null,
+      }));
+      applyAutoDc();
+      // c/c fra s_l,max for DET NYE snittet (`d` er skjemaets estimat, som
+      // `validate()` bruker), rundet ned til 25 mm og høyst 200.
+      const d = derived(state).d_eff;
+      const slMax = Number.isFinite(d) && d > 0 ? 0.75 * d : null;
+      // Hvorfor Ø og c/c ble som de ble — kvitteringen skal forklare valget, ikke
+      // bare oppgi det (sluttrunden).
+      const why = { dia_reason: 'default', asw_s: null, asw_s_min: null, d: Number.isFinite(d) ? d : null };
+      if (slMax !== null) {
+        const sp = Math.max(25, Math.min(200, Math.floor(slMax / 25) * 25));
+        // ρ_w,min (9.2.2(5)): neste standarddiameter til A_sw/s rekker.
+        const need = (0.08 * Math.sqrt(Number((state.concrete || {}).fck)) / Number(stirrup.fywk))
+          * SLAB_WIDTH;
+        let dia = Number(stirrup.dia);
+        for (const cand of [dia, 14, 16, 20]) {
+          if (cand < dia) continue;
+          dia = cand;
+          if (!(Number(stirrup.legs) * barArea(dia) / sp < need)) break;
+        }
+        why.dia_reason = dia === stDia ? 'default' : 'rho_w_min';
+        why.asw_s_min = need;
+        why.asw_s = Number(stirrup.legs) * barArea(dia) / sp;
+        why.default_dia = stDia;
+        stirrup = { ...stirrup, spacing: sp, dia };
+        state = cloneState({ ...state, shear: { ...state.shear, stirrups: [stirrup] } });
+        applyAutoDc();
+        if (dia !== stDia) {
+          // En grovere bøyle flytter jernene inn og gjør `d` mindre: c/c må kanskje ned.
+          const d2 = derived(state).d_eff;
+          const sp2 = Math.max(25, Math.min(sp, Math.floor((0.75 * d2) / 25) * 25));
+          if (Number.isFinite(sp2) && sp2 !== sp) {
+            stirrup = { ...stirrup, spacing: sp2 };
+            state = cloneState({ ...state, shear: { ...state.shear, stirrups: [stirrup] } });
+          }
+        }
+      }
+      notify();
+      return {
+        converted: true,
+        replacedParkedBeam: parkedBeam,
+        layers: summary,
+        stirrup: {
+          id: stirrup.id, dia: stirrup.dia, spacing: stirrup.spacing, sl_max: slMax, legs: stirrup.legs,
+          ...why, asw_s: Number(stirrup.legs) * barArea(stirrup.dia) / Number(stirrup.spacing),
+        },
+      };
+    },
+
+    /**
      * Laster et nytt polygon inn i det frie tverrsnittet (fil eller innliming).
      *
      * Bare når typen ER `'custom'` — ellers `null`, og ingenting endres: et polygon som
@@ -1016,16 +1215,22 @@ export function createStore(initial) {
      */
     updateLayer(id, values) {
       const touchesDc = 'dc' in values;
+      const current = state.layers.find((l) => l.id === id);
+      // Et lag som bytter KANT kan ikke dele rad med lagene det forlater (v6
+      // §1.1) — de blir igjen som sin egen rad, og laget får sin egen.
+      const moves = current && 'edge' in values && values.edge !== current.edge;
+      const base = moves ? detachFromRow(state.layers, id) : state.layers;
       state = cloneState({
         ...state,
-        layers: state.layers.map((l) => {
+        layers: base.map((l) => {
           if (l.id !== id) return l;
-          const next = { ...l, ...values };
+          const next = normaliseRowFields({ ...l, ...values });
           if (touchesDc) next.dc_auto = false;
           return next;
         }),
       });
-      if (touchesDc || 'dia' in values || 'edge' in values || 'dc_auto' in values) {
+      // `row_with` flytter laget inn i (eller ut av) en rad, og dermed `dc`.
+      if (touchesDc || 'dia' in values || 'edge' in values || 'dc_auto' in values || 'row_with' in values) {
         applyAutoDc();
       }
       notify();
@@ -1047,16 +1252,30 @@ export function createStore(initial) {
         dc_auto: true,
         dc: stackedDc(state, src.edge, src.dia),
       };
+      // Kopien STABLES som en ny rad (over); den blir ikke med i kildens rad.
+      // Med `row_with` arvet ville den ha delt rad med kilden, men stått med en
+      // `dc` regnet for raden innenfor.
+      delete copy.row_with;
       const at = state.layers.indexOf(src) + 1;
       const layers = state.layers.slice();
       layers.splice(at, 0, copy);
       state = cloneState({ ...state, layers });
+      // Et platelag (per meter) i en bjelke kopieres ikke som et NYTT platelag
+      // (sluttrunden, punkt 1): kopien blir så mange jern som får plass.
+      if (state.sectionType !== 'slab' && copy.mode === 'spacing') {
+        const patch = spacingLayerToBars(copy, barGeometry(state), state);
+        state = cloneState({
+          ...state,
+          layers: state.layers.map((l) => (l.id === copy.id ? normaliseRowFields({ ...l, ...patch }) : l)),
+        });
+      }
       notify();
-      return copy;
+      return state.layers.find((l) => l.id === copy.id);
     },
 
     removeLayer(id) {
-      state = cloneState({ ...state, layers: state.layers.filter((l) => l.id !== id) });
+      // Raden laget delte, holdes samlet (v6 §1.1) — se `detachFromRow`.
+      state = cloneState({ ...state, layers: detachFromRow(state.layers, id).filter((l) => l.id !== id) });
       applyAutoDc();
       notify();
       return state;
@@ -1144,6 +1363,9 @@ export function createStore(initial) {
         ...state.shear,
         stirrups: (state.shear.stirrups || []).map((st) => createStirrup(state, { ...st })),
       };
+      // Radfeltene (v6 §1.1) normaliseres her også — et `setInputs`-kall går
+      // utenom `createLayer`. For et lag uten dem er dette ingenting.
+      state.layers = state.layers.map((l) => normaliseRowFields({ ...l }));
       // En lastet fil skal runde tilbake til NØYAKTIG samme tilstand, så `dc`
       // røres ikke her. Bøyla er eneste kilde til diameteren nå, så fila kan
       // ikke lenger være uenig med seg selv om hvilken bøyle jernene ligger
@@ -1164,9 +1386,12 @@ export function createStore(initial) {
       // Løpenumrene leses av ID-ENE, og lagene/bøylene TELLES OGSÅ I STASHET:
       // en fil med bjelken L1–L5 parkert og én plate aktiv ville ellers gitt
       // `L2` til neste lag, og «L2» ville betydd to ulike lag i samme økt.
-      layerSeq = Math.max(layerSeq, maxSeq(allLayers(state), 'L'));
-      comboSeq = Math.max(comboSeq, maxSeq(state.combos, 'C'));
-      stirrupSeq = Math.max(stirrupSeq, maxSeq(allStirrups(state), 'S'));
+      // ETTER EN LASTET FIL fortsetter løpenumrene fra fila (sluttrunden), ikke fra
+      // økten: fila erstatter alt, så ingen gammel id kan bety noe lenger. MÅLT før: en
+      // økt som hadde vært oppe i L12 ga L13 som neste lag i et eksempel med L1–L3.
+      layerSeq = maxSeq(allLayers(state), 'L');
+      comboSeq = maxSeq(state.combos, 'C');
+      stirrupSeq = maxSeq(allStirrups(state), 'S');
       notify();
       return state;
     },
